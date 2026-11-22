@@ -1,7 +1,10 @@
 /**
  * GigList Core Engine
- * v10.5.0 — 2026-11-19
+ * v10.5.1 — 2026-11-22
  * ------------------------------------------------------------------
+ * ✅ Band mode: setlists no longer appear twice when a show is opened while band data is still loading
+ * ------------------------------------------------------------------
+ * v10.5.0 — 2026-11-19
  * ✅ Fixed sharing of future shows to load page correctly and included show count down
  */
 
@@ -44,7 +47,7 @@ import { syncPushSubscription, initPushUI } from './modules/push.js';
 // Expose on window so profile.js can call it without a direct import
 window.checkNudgeTrigger = checkNudgeTrigger;
 
-const APP_VERSION = "10.5.0";
+const APP_VERSION = "10.5.1";
 
 // Columns of profiles that the app is allowed to read (see the column grants
 // in Supabase). home_lat / home_lng / home_label are deliberately excluded:
@@ -1188,7 +1191,12 @@ window.viewGigDetails = async (key) => {
         if (!alreadyLoaded) {
             try {
                 const perfs = await Data.loadPerformances([key], window.allVenues || {});
-                window.performanceData = [...(window.performanceData || []), ...perfs];
+                // band.js's background full load can land while this fetch is in
+                // flight (opening a show soon after entering band mode), so only
+                // append rows that still aren't there — otherwise the modal shows
+                // each setlist twice.
+                const have = new Set((window.performanceData || []).map(p => p.id));
+                window.performanceData = [...(window.performanceData || []), ...perfs.filter(p => !have.has(p.id))];
             } catch (err) {
                 console.warn('viewGigDetails: performance fetch failed for', key, err);
             }
