@@ -2,7 +2,7 @@
 // Gig List — Service Worker
 // ─────────────────────────────────────────────────────────────────────────────
 
-const CACHE_NAME = 'gig-list-v16';
+const CACHE_NAME = 'gig-list-v18';
 const APP_BASE   = '/GigList/';
 const APP_ROOT   = APP_BASE + 'vault.html';
 
@@ -297,7 +297,7 @@ self.addEventListener('push', (event) => {
   // If it only supplies data.journalId (legacy fallback), build the url here.
   // If neither, default to the app root.
   if (!data.url && data.journalId) {
-    data.url = `APPROOT?open={encodeURIComponent(data.journalId)}`;
+    data.url = `${APP_ROOT}?open=${encodeURIComponent(data.journalId)}`;
   }
   if (!data.url) {
     data.url = APP_ROOT;

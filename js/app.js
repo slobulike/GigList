@@ -1,14 +1,9 @@
 /**
  * GigList Core Engine
- * v10.5.2 — 2026-12-01
+ * v10.5.3 — 2026-12-01
  * ------------------------------------------------------------------
- * ✅ Shared show links now preview as the specific show (band, venue, date, artist photo) in WhatsApp, iMessage, Slack etc.
+ * ✅ Bug fixes to malformed files following Opus 5.5 support on Windows
  * ------------------------------------------------------------------
- * v10.5.1 — 2026-11-22
- * ✅ Band mode: setlists no longer appear twice when a show is opened while band data is still loading
- * ------------------------------------------------------------------
- * v10.5.0 — 2026-11-19
- * ✅ Fixed sharing of future shows to load page correctly and included show count down
  */
 
 import * as Data from './modules/data.js';
@@ -42,7 +37,7 @@ import { initModalAudioAction } from './modules/spotify.js';
 import { teardownModalTips } from './modules/modal-tips.js';
 import { checkNudgeTrigger, initExploreCard } from './modules/tip-nudges.js';
 import { openPhotoCropModal } from './modules/photo-crop.js';
-import { buildShareUrl, showSlug } from './modules/share-link.js';
+import { buildShareUrl, showSlug, shareShow } from './modules/share-link.js';
 import './modules/collection-charts.js';
 import './modules/stats-switcher.js';
 import { initMixPlaylistCard } from './modules/mix-playlist.js';
@@ -51,7 +46,7 @@ import { syncPushSubscription, initPushUI } from './modules/push.js';
 // Expose on window so profile.js can call it without a direct import
 window.checkNudgeTrigger = checkNudgeTrigger;
 
-const APP_VERSION = "10.5.2";
+const APP_VERSION = "10.5.3";
 
 // Columns of profiles that the app is allowed to read (see the column grants
 // in Supabase). home_lat / home_lng / home_label are deliberately excluded:
@@ -1105,7 +1100,7 @@ window.applyChartFilter = (type, value) => {
 
     if (type === 'month') {
         const monthPrefixes = ['/01/','/02/','/03/','/04/','/05/','/06/','/07/','/08/','/09/','/10/','/11/','/12/'];
-        if (searchInput) searchInput.value = `monthPrefixes[value.month]{value.year}`;
+        if (searchInput) searchInput.value = `${monthPrefixes[value.month]}${value.year}`;
     } else {
         if (searchInput) searchInput.value = value;
     }
@@ -1452,10 +1447,10 @@ async function _uploadCroppedScrapbookPhoto(file, journalKey, formattedDate, cle
     const folder = isBandMode
         ? (window.currentArtist || 'band').toLowerCase().replace(/[^a-z0-9]/g, '-')
         : userId;
-    const storagePath = `folder/{formattedDate}-${cleanVenue}.jpg`;
+    const storagePath   = `${folder}/${formattedDate}-${cleanVenue}.jpg`;
     // Uncropped source lives in a subfolder so folder listings / the modal's
     // filename search never mistake it for the displayed photo.
-    const originalPath = `folder/originals/{formattedDate}-${cleanVenue}.jpg`;
+    const originalPath  = `${folder}/originals/${formattedDate}-${cleanVenue}.jpg`;
 
     const btn = document.getElementById('h-camera-btn');
     const originalHTML = btn?.innerHTML;
@@ -1568,34 +1563,22 @@ window.browseBandMode = function() {
  * Triggers the native share sheet or copies link to clipboard
  * @param {Object} gig - The gig object from journalData
  */
+
 window.shareGig = async (gig) => {
     if (!gig) return;
 
-    // Matches your local data key
     const rawKey = gig['Journal Key'] || gig.JournalKey;
     const safeKey = btoa(rawKey);
 
     const bandName = gig.Band || "Gig";
     const venueName = gig.OfficialVenue || gig.Venue || "Venue";
-    const shareUrl = buildShareUrl(safeKey, showSlug(bandName, venueName));
-
     const dateText = gig.Date ? ` on ${gig.Date}` : '';
-    const shareData = {
-        title: `${bandName} at ${venueName}`,
-        text: `${bandName} at venueName{dateText} — check it out on Gig List`,
-        url: shareUrl
-    };
 
-    try {
-        if (navigator.share) {
-            await navigator.share(shareData);
-        } else {
-            await navigator.clipboard.writeText(shareUrl);
-            window.showToast("Link copied to clipboard!", "success");
-        }
-    } catch (err) {
-        if (err.name !== 'AbortError') console.error("Share failed:", err);
-    }
+    await shareShow({
+        title: `${bandName} at ${venueName}`,
+        text:  `${bandName} at ${venueName}${dateText} — check it out on Gig List`,
+        url:   buildShareUrl(safeKey, showSlug(bandName, venueName)),
+    }, () => window.showToast("Link copied to clipboard!", "success"));
 };
 
 // ─── DATA CONTROLS ────────────────────────────────────────────────────────────

@@ -15,7 +15,7 @@ const APP_BASE = 'https://slobulike.github.io/GigList/';
 
 /** Pretty, cosmetic slug — not used for lookup. */
 export function showSlug(band, venue) {
-    return `band||'Gig'-{venue || 'Venue'}`
+    return `${band || 'Gig'}-${venue || 'Venue'}`
         .toLowerCase().replace(/[^a-z0-9]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
 }
 
@@ -28,4 +28,26 @@ export function buildShareUrl(encodedKey, slug) {
     url.searchParams.set('k', encodedKey);
     if (slug) url.searchParams.set('s', slug);
     return url.toString();
+}
+
+/**
+ * Shared share action for every "Share" button (gig modal, show.html).
+ * Opens the native share sheet where available, otherwise copies the link.
+ * A cancelled share sheet is not an error.
+ *
+ * @param {{title: string, text: string, url: string}} data
+ * @param {() => void} [onCopied] - called after the clipboard fallback succeeds
+ *                                  (use it to show a "Link copied" toast)
+ */
+export async function shareShow({ title, text, url }, onCopied) {
+    try {
+        if (navigator.share) {
+            await navigator.share({ title, text, url });
+        } else {
+            await navigator.clipboard.writeText(url);
+            onCopied?.();
+        }
+    } catch (err) {
+        if (err.name !== 'AbortError') console.error('Share failed:', err);
+    }
 }

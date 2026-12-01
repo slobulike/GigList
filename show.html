@@ -324,7 +324,7 @@
 <script type="module">
     import { supabase } from './js/modules/supabase.js';
     import { escapeHtml, safeUrl } from './js/modules/utils.js';
-    import { buildShareUrl } from './js/modules/share-link.js';
+    import { buildShareUrl, shareShow } from './js/modules/share-link.js';
 
     // ── Helpers ────────────────────────────────────────────────────────────
 
@@ -363,7 +363,7 @@
     // that could break out of url('...') are encoded here. '' → caller skips.
     function cssBgUrl(raw) {
         const u = safeUrl(raw);
-        return u ? `url('${u.replace(/'/g, '%27').replace(//g,'%28').replace(//g, '%29').replace(/\\/g, '%5C')}')` : '';
+        return u ? `url('${u.replace(/'/g, '%27').replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/\\/g, '%5C')}')` : '';
     }
 
     function setlist_html(raw, maxVisible = 12) {
@@ -406,23 +406,16 @@
         }
     }
 
-    function setupShare(title, text) {
-        // Always share the canonical link (via the share Worker when configured)
-        // rather than window.location.href, so previews are show-specific.
-        const params = new URLSearchParams(window.location.search);
-        const url = buildShareUrl(readKeyParam(params), params.get('s') || '');
-        const doShare = () => {
-            if (navigator.share) {
-                navigator.share({ title, text, url }).catch(() => {});
-            } else {
-                navigator.clipboard.writeText(url).then(() => {
-                    showToast('Link copied!');
-                }).catch(() => {});
-            }
-        };
-        document.getElementById('share-btn').addEventListener('click', doShare);
-        document.getElementById('share-bottom-btn').addEventListener('click', doShare);
-    }
+function setupShare(title, text) {
+    const params = new URLSearchParams(window.location.search);
+    const url = buildShareUrl(readKeyParam(params), params.get('s') || '');
+    const doShare = () => shareShow(
+        { title, text: `${title} — check it out on Gig List`, url },
+        () => showToast('Link copied!')
+    );
+    document.getElementById('share-btn').addEventListener('click', doShare);
+    document.getElementById('share-bottom-btn').addEventListener('click', doShare);
+}
 
     // Older share links put raw base64 in the URL unencoded, so any '+' arrives
     // as a space via URLSearchParams — restore it before atob().
@@ -770,8 +763,8 @@
                 if (festBg) document.getElementById('festival-bg').style.backgroundImage = festBg;
             }
 
-            pageTitle = isUpcoming ? `band—Comingup`:`{band} — Lineup`;
-            pageDesc  = `lineupNames.length?lineupNames.length+'bandsat':''{venue}, ${dateText} — tracked on Gig List`;
+            pageTitle = isUpcoming ? `${band} — Coming up` : `${band} — Lineup`;
+pageDesc  = `${lineupNames.length ? lineupNames.length + ' bands at ' : ''}${venue}, ${dateText} — tracked on Gig List`;
 
         } else {
             // ── Standard show hero ──────────────────────────────────────────
