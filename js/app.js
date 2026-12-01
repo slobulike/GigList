@@ -1,7 +1,10 @@
 /**
  * GigList Core Engine
- * v10.5.1 — 2026-11-22
+ * v10.5.2 — 2026-12-01
  * ------------------------------------------------------------------
+ * ✅ Shared show links now preview as the specific show (band, venue, date, artist photo) in WhatsApp, iMessage, Slack etc.
+ * ------------------------------------------------------------------
+ * v10.5.1 — 2026-11-22
  * ✅ Band mode: setlists no longer appear twice when a show is opened while band data is still loading
  * ------------------------------------------------------------------
  * v10.5.0 — 2026-11-19
@@ -39,6 +42,7 @@ import { initModalAudioAction } from './modules/spotify.js';
 import { teardownModalTips } from './modules/modal-tips.js';
 import { checkNudgeTrigger, initExploreCard } from './modules/tip-nudges.js';
 import { openPhotoCropModal } from './modules/photo-crop.js';
+import { buildShareUrl, showSlug } from './modules/share-link.js';
 import './modules/collection-charts.js';
 import './modules/stats-switcher.js';
 import { initMixPlaylistCard } from './modules/mix-playlist.js';
@@ -47,7 +51,7 @@ import { syncPushSubscription, initPushUI } from './modules/push.js';
 // Expose on window so profile.js can call it without a direct import
 window.checkNudgeTrigger = checkNudgeTrigger;
 
-const APP_VERSION = "10.5.1";
+const APP_VERSION = "10.5.2";
 
 // Columns of profiles that the app is allowed to read (see the column grants
 // in Supabase). home_lat / home_lng / home_label are deliberately excluded:
@@ -1101,7 +1105,7 @@ window.applyChartFilter = (type, value) => {
 
     if (type === 'month') {
         const monthPrefixes = ['/01/','/02/','/03/','/04/','/05/','/06/','/07/','/08/','/09/','/10/','/11/','/12/'];
-        if (searchInput) searchInput.value = `${monthPrefixes[value.month]}${value.year}`;
+        if (searchInput) searchInput.value = `monthPrefixes[value.month]{value.year}`;
     } else {
         if (searchInput) searchInput.value = value;
     }
@@ -1448,10 +1452,10 @@ async function _uploadCroppedScrapbookPhoto(file, journalKey, formattedDate, cle
     const folder = isBandMode
         ? (window.currentArtist || 'band').toLowerCase().replace(/[^a-z0-9]/g, '-')
         : userId;
-    const storagePath = `${folder}/${formattedDate}-${cleanVenue}.jpg`;
+    const storagePath = `folder/{formattedDate}-${cleanVenue}.jpg`;
     // Uncropped source lives in a subfolder so folder listings / the modal's
     // filename search never mistake it for the displayed photo.
-    const originalPath = `${folder}/originals/${formattedDate}-${cleanVenue}.jpg`;
+    const originalPath = `folder/originals/{formattedDate}-${cleanVenue}.jpg`;
 
     const btn = document.getElementById('h-camera-btn');
     const originalHTML = btn?.innerHTML;
@@ -1571,16 +1575,14 @@ window.shareGig = async (gig) => {
     const rawKey = gig['Journal Key'] || gig.JournalKey;
     const safeKey = btoa(rawKey);
 
-    // Clean slugs for aesthetics
     const bandName = gig.Band || "Gig";
     const venueName = gig.OfficialVenue || gig.Venue || "Venue";
-    const prettySlug = `${bandName}-${venueName}`.toLowerCase().replace(/[^a-z0-9]/g, '-').replace(/-+/g, '-');
+    const shareUrl = buildShareUrl(safeKey, showSlug(bandName, venueName));
 
-    const shareUrl = `${window.location.origin}${window.location.pathname.replace('vault.html', 'show.html')}?k=${safeKey}&s=${prettySlug}`;
-
+    const dateText = gig.Date ? ` on ${gig.Date}` : '';
     const shareData = {
         title: `${bandName} at ${venueName}`,
-        text: `Check out this show on GigList!`,
+        text: `${bandName} at venueName{dateText} — check it out on Gig List`,
         url: shareUrl
     };
 
