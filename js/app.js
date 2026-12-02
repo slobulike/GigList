@@ -1,8 +1,8 @@
 /**
  * GigList Core Engine
- * v10.5.3 — 2026-12-01
+ * v10.6.0 — 2026-12-02
  * ------------------------------------------------------------------
- * ✅ Bug fixes to malformed files following Opus 5.5 support on Windows
+ * ✅ GigList Wrapped
  * ------------------------------------------------------------------
  */
 
@@ -46,7 +46,7 @@ import { syncPushSubscription, initPushUI } from './modules/push.js';
 // Expose on window so profile.js can call it without a direct import
 window.checkNudgeTrigger = checkNudgeTrigger;
 
-const APP_VERSION = "10.5.3";
+const APP_VERSION = "10.6.0";
 
 // Columns of profiles that the app is allowed to read (see the column grants
 // in Supabase). home_lat / home_lng / home_label are deliberately excluded:
@@ -816,6 +816,11 @@ function refreshUI() {
     UI.updateTicker(results);
     UI.renderOTDBanner(results);
     UI.renderCarousel(results);
+
+    // ── Wrapped banner ────────────────────────────────────────────────────
+    if (currentUser?.Type === 'Personal' && !window.isBandMode) {
+    import('./modules/wrapped.js').then(m => m.initWrappedBanner(window.journalData));
+    }
 
     // ── Tip explore card ──────────────────────────────────────────────────────
     // Shown on home screen below carousel for new/low-engagement users.
