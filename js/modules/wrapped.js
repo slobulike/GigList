@@ -16,7 +16,7 @@
 import { escapeHtml, parseDate } from './utils.js';
 import { supabase } from './supabase.js';
 
-const MIN_SHOWS  = 5;                 // shows needed in the year to unlock Wrapped
+const MIN_SHOWS  = 1;                 // shows needed in the year to unlock Wrapped
 const MIN_FIRST_TIMERS_SLIDE = 3;     // "fresh faces" slide needs at least this many
 const BANNER_ID  = 'wrapped-banner';
 const OVERLAY_ID = 'wrapped-overlay';
