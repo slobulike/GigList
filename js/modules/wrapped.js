@@ -13,10 +13,11 @@
  * or run window.openWrapped(2025) in the console.
  */
 
-import { escapeHtml, parseDate } from './utils.js';
+import { escapeHtml, parseDate, parseActList, normalizeArtist, isFestivalRow } from './utils.js';
 import { supabase } from './supabase.js';
+import { getCompanionsForGig } from './data.js';
 
-const MIN_SHOWS  = 1;                 // shows needed in the year to unlock Wrapped
+const MIN_SHOWS  = 5;                 // shows needed in the year to unlock Wrapped
 const MIN_FIRST_TIMERS_SLIDE = 3;     // "fresh faces" slide needs at least this many
 const BANNER_ID  = 'wrapped-banner';
 const OVERLAY_ID = 'wrapped-overlay';
@@ -87,6 +88,56 @@ function ensureLeaflet() {
 const yearOf = (g) => Number(String(g.Date || '').split('/')[2]) || null;
 const venueKeyOf = (g) => (window.venueKey ? window.venueKey(g) : g.OfficialVenue) || g.OfficialVenue || '';
 
+// ─── ACTS (headliner + notable supports + festival lineup) ───────────────────
+// "How many artists did you see" counts everyone on the bill, not just journals.band
+// (for a festival that is the festival's name, not an artist). Parsing and name
+// normalising reuse the app's own helpers from utils.js so this agrees with the
+// rest of GigList (data.js builds LineupImages the same way).
+const _acts = (text, opts) => (text ? Array.from(parseActList(text, opts) || []) : []);
+const actsOf = (g) => {
+    const lineup  = _acts(g['Festival Lineups'] || g.festival_lineups, { splitCommas: false });
+    const support = _acts(g['Notable Support']  || g.notable_support,  { splitCommas: true });
+    const fest    = isFestivalRow(g);
+    const head    = g.Band && !(fest && lineup.length) ? [{ name: g.Band, head: true }] : [];   // festival name isn't an artist
+    return [...head,
+        ...support.map(name => ({ name, head: false })),
+        ...(fest ? lineup : []).map(name => ({ name, head: false }))];
+};
+const countActs = (gigs) => {
+    const seen = new Set();
+    gigs.forEach(g => actsOf(g).forEach(({ name }) => { const k = normalizeArtist(name); if (k) seen.add(k); }));
+    return seen.size;
+};
+
+// Images for acts we only know by name (supports, lineup acts with no row of their own).
+// Filled by loadActImages from the artists table; read synchronously by computeWrapped.
+const _actImg = new Map();         // normalised name -> image url ('' = looked up, none found)
+const _actImgCache = new Map();    // year -> in-flight/finished promise
+function loadActImages(year, all) {
+    if (_actImgCache.has(year)) return _actImgCache.get(year);
+    const p = (async () => {
+        try {
+            const names = new Map();
+            (all || []).filter(g => g.Date && yearOf(g) === year).forEach(g =>
+                actsOf(g).forEach(({ name }) => { const k = normalizeArtist(name); if (k && !_actImg.has(k) && !names.has(k)) names.set(k, name); }));
+            const todo = [...names.values()];
+            for (let i = 0; i < todo.length; i += 80) {
+                const { data } = await supabase.from('artists').select('name, spotify_image_url').in('name', todo.slice(i, i + 80));
+                (data || []).forEach(a => {
+                    const k = normalizeArtist(a.name);
+                    if (k && !_actImg.get(k)) _actImg.set(k, cleanUrl(a.spotify_image_url));
+                });
+            }
+            names.forEach((_, k) => { if (!_actImg.has(k)) _actImg.set(k, ''); });   // don't re-ask for misses
+        } catch (e) {
+            console.warn('[Wrapped] artist image lookup failed:', e?.message || e);
+            _actImgCache.delete(year);   // allow a retry next time
+        }
+    })();
+    _actImgCache.set(year, p);
+    return p;
+}
+
 function computeWrapped(year, all) {
     const endOfToday = new Date(); endOfToday.setHours(23, 59, 59, 999);
 
@@ -110,15 +161,60 @@ function computeWrapped(year, all) {
     const artistList = [...byArtist.values()].sort((x, y) => y.count - x.count || x.name.localeCompare(y.name));
     const hasImg = (a) => imgList(a.gig).length > 0;
 
+    // Everyone on the bill this year: headliners + notable supports + festival acts.
+    // Headliners keep their real gig row. Other acts get a stand-in row carrying
+    // whatever image we can find (another show they headlined, a festival lineup
+    // photo, or the artists-table lookup), so avatar slides can treat them alike.
+    const imgByKey = new Map();
+    const keepImgs = (k, urls) => { if (k && urls.length && !imgByKey.has(k)) imgByKey.set(k, urls); };
+    done.forEach(g => {
+        if (g.Band && !isFestivalRow(g)) keepImgs(normalizeArtist(g.Band), imgList(g));
+        (g.LineupImages || []).forEach(i => { const u = cleanUrl(i?.url); if (u) keepImgs(normalizeArtist(i.name), [u]); });
+    });
+    const actMap = new Map();
+    gigs.forEach(g => {
+        const rowKeys = new Set();
+        actsOf(g).forEach(({ name, head }) => {
+            const key = normalizeArtist(name);
+            if (!key || rowKeys.has(key)) return;
+            rowKeys.add(key);
+            const a = actMap.get(key) || { key, name, count: 0, gig: null, headliner: false };
+            a.count++;
+            if (head) {
+                a.headliner = true;
+                if (!a.gig || (!imgList(a.gig).length && imgList(g).length)) a.gig = g;
+            }
+            actMap.set(key, a);
+        });
+    });
+    actMap.forEach(a => {
+        if (a.gig && imgList(a.gig).length) return;                     // headliner with its own images
+        const urls = imgByKey.get(a.key) || (_actImg.get(a.key) ? [_actImg.get(a.key)] : []);
+        if (urls.length || !a.gig) a.gig = { Band: a.name, ArtistImages: urls, SpotifyImageUrl: urls[0] || null };
+    });
+    const hasImgAct = (a) => imgList(a.gig).length > 0;
+    const actList = [...actMap.values()].sort((x, y) =>
+        y.count - x.count || Number(y.headliner) - Number(x.headliner) || x.name.localeCompare(y.name));
+
+    // First-timers across everyone on the bill: acts whose earliest appearance (any role) is this year
+    const actFirstYear = {};
+    done.forEach(g => {
+        const y = yearOf(g);
+        if (!y) return;
+        actsOf(g).forEach(({ name }) => {
+            const k = normalizeArtist(name);
+            if (k && (actFirstYear[k] === undefined || y < actFirstYear[k])) actFirstYear[k] = y;
+        });
+    });
+    const actFirstTimers = actList.filter(a => actFirstYear[a.key] === year)
+        .sort((x, y) => Number(hasImgAct(y)) - Number(hasImgAct(x)));
+
     // First-timers: artists whose earliest logged show is this year
     const firstYear = {};
     done.forEach(g => {
         const y = yearOf(g);
         if (g.Band && y && (firstYear[g.Band] === undefined || y < firstYear[g.Band])) firstYear[g.Band] = y;
     });
-    const firstTimerList = artistList.filter(a => firstYear[a.name] === year)
-        .sort((x, y) => Number(hasImg(y)) - Number(hasImg(x)));
-
     // "Top artist" = the artist seen this year that you've seen most overall.
     // (Most people see an artist once a year, so most-this-year feels arbitrary.)
     const allTimeCount = {};
@@ -130,9 +226,40 @@ function computeWrapped(year, all) {
     const months = Array(12).fill(0);
     gigs.forEach(g => { const m = parseInt(g.Date.split('/')[1]) - 1; if (m >= 0 && m < 12) months[m]++; });
     const busiestIdx = months.indexOf(Math.max(...months));
-    const monthNames = new Set(gigs.filter(g => parseInt(g.Date.split('/')[1]) - 1 === busiestIdx).map(g => g.Band));
-    const monthArtists = artistList.filter(a => monthNames.has(a.name))
-        .sort((x, y) => Number(hasImg(y)) - Number(hasImg(x)));
+    const monthKeys = new Set();
+    gigs.filter(g => parseInt(g.Date.split('/')[1]) - 1 === busiestIdx)
+        .forEach(g => actsOf(g).forEach(({ name }) => monthKeys.add(normalizeArtist(name))));
+    const monthArtists = actList.filter(a => monthKeys.has(a.key))
+        .sort((x, y) => Number(hasImgAct(y)) - Number(hasImgAct(x)));
+
+    // Buddies: everyone tagged as a companion on this year's shows. Uses the app's merged source
+    // (structured gig_companions tags first, legacy 'Went With' text as fallback) and resolves
+    // names to accepted buddies (window._following) so legacy text and tags merge into one person.
+    const lc = (v) => String(v || '').toLowerCase().trim();
+    const following = (() => { const f = window._following; return Array.isArray(f) ? f : Array.from(f?.values?.() || []); })();
+    const followBy = new Map();
+    following.forEach(b => {
+        if (b?.id != null) followBy.set(`id:${b.id}`, b);
+        [b?.display_name, b?.username].forEach(nm => { const k = lc(nm); if (k && !followBy.has(`n:${k}`)) followBy.set(`n:${k}`, b); });
+    });
+    const buddiesOf = (g) => {
+        const out = new Map();
+        getCompanionsForGig(g).forEach(c => {
+            const f = (c.userId != null && followBy.get(`id:${c.userId}`)) || followBy.get(`n:${lc(c.name)}`) || null;
+            const id = c.userId ?? f?.id ?? null;
+            const key = id != null ? `u:${id}` : `n:${lc(c.name)}`;
+            if (key === 'n:' || out.has(key)) return;
+            out.set(key, { key, name: f?.display_name || f?.username || c.name, avatar: cleanUrl(f?.avatar_url) });
+        });
+        return out;
+    };
+    const buddyMap = new Map();
+    gigs.forEach(g => buddiesOf(g).forEach((b, key) => {
+        const e = buddyMap.get(key) || { ...b, count: 0, allTime: 0, gigs: [] };
+        e.count++; e.gigs.push(g); buddyMap.set(key, e);
+    }));
+    if (buddyMap.size) done.forEach(g => buddiesOf(g).forEach((_, key) => { const e = buddyMap.get(key); if (e) e.allTime++; }));
+    const buddies = [...buddyMap.values()].sort((x, y) => y.count - x.count || y.allTime - x.allTime || x.name.localeCompare(y.name));
 
     // Top venue of the year (ties: most visits all-time)
     const vm = new Map();
@@ -157,13 +284,14 @@ function computeWrapped(year, all) {
     return {
         year,
         shows: gigs.length,
-        artists: artistList.length,
+        artists: actList.length,    // everyone on the bill
         venues: new Set(gigs.map(g => g.OfficialVenue).filter(Boolean)).size,
-        artistList, firstTimerList,
+        buddies,
+        artistList, firstTimerList: actFirstTimers, actList,   // artistList = headliners only (top artist, intro mosaic)
         top,
         months, busiestIdx, busiestCount: months[busiestIdx] || 0, monthArtists,
         venue,
-        prevArtists: new Set(prev.map(g => g.Band).filter(Boolean)).size,
+        prevArtists: countActs(prev),
         upcoming,
     };
 }
@@ -229,6 +357,58 @@ const avatar = (g, seed, px) => {
 const avatarRow = (list, seed, px, max) =>
     `<div class="w-in" style="--d:.3s;display:flex;margin:6px 0 16px">` +
     list.slice(0, max).map((a, i) => `<span title="${escapeHtml(a.name)}" style="margin-left:${i ? -Math.round(px * .3) : 0}px">${avatar(a.gig, seed, px)}</span>`).join('') + `</div>`;
+
+// Dense, wrapping cloud of avatars (for slides where the point is "lots of them").
+// Past `max` the last tile becomes a "+N" chip rather than silently dropping the rest.
+const avatarCloud = (list, seed, px, max) => {
+    const shown = list.slice(0, max), rest = list.length - shown.length;
+    return `<div style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 14px">` +
+        shown.map((a, i) => `<span class="w-in" title="${escapeHtml(a.name)}" style="--d:${(.25 + i * .025).toFixed(3)}s">${avatar(a.gig, seed, px)}</span>`).join('') +
+        (rest > 0 ? `<span class="w-in" style="--d:${(.25 + shown.length * .025).toFixed(3)}s;width:${px}px;height:${px}px;border-radius:50%;border:2px solid rgba(255,255,255,.6);box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;font-weight:900;font-size:${Math.round(px / 3)}px">+${rest}</span>` : '') +
+        `</div>`;
+};
+
+// A buddy's circle: their profile photo over an initial (the overlay hides a broken <img>, leaving the initial)
+const buddyAvatar = (b, size, fontSize, gold = false) =>
+    `<div style="position:relative;width:${size};height:${size};border-radius:50%;border:${gold ? '3px solid #fbbf24' : '2px solid #fff'};box-sizing:border-box;overflow:hidden;background:rgba(255,255,255,.22);display:flex;align-items:center;justify-content:center;font-weight:900;font-size:${fontSize}">` +
+    `<span>${escapeHtml((b.name || '?')[0].toUpperCase())}</span>` +
+    (b.avatar ? `<img src="${escapeHtml(b.avatar)}" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover">` : '') + `</div>`;
+
+// "Connected" view of the crew: you at the centre, buddies on rings around you (closest ring = most shows
+// together, node size = shows together), a line from you to each, and a fainter dashed line between any two
+// buddies who were at the same show. Positions are percentages of a square box, so it scales to any screen.
+function buddyNetwork(list) {
+    const n = list.length;
+    const maxC = Math.max(...list.map(b => b.count)), minC = Math.min(...list.map(b => b.count));
+    const dia = (b) => 9 + (maxC === minC ? 3 : 6 * (b.count - minC) / (maxC - minC));
+    const inner = n <= 6 ? 0 : Math.min(5, Math.ceil(n * 0.4));
+    const pos = list.map((b, i) => {
+        let r, idx, cnt, off = 0;
+        if (!inner)          { r = 32; idx = i;         cnt = n; }
+        else if (i < inner)  { r = 21; idx = i;         cnt = inner; }
+        else                 { r = 37; idx = i - inner; cnt = n - inner; off = Math.PI / cnt; }
+        const a = -Math.PI / 2 + off + (idx / cnt) * Math.PI * 2;
+        return { b, x: 50 + r * Math.cos(a), y: 50 + r * Math.sin(a), d: dia(b) };
+    });
+    const f1 = (v) => v.toFixed(1);
+    const lines = [];
+    for (let i = 0; i < n; i++) {
+        const gi = new Set(pos[i].b.gigs);
+        for (let j = i + 1; j < n; j++) {
+            if (pos[j].b.gigs.some(g => gi.has(g)))
+                lines.push(`<line x1="${f1(pos[i].x)}" y1="${f1(pos[i].y)}" x2="${f1(pos[j].x)}" y2="${f1(pos[j].y)}" stroke="#fff" stroke-opacity=".22" stroke-width=".35" stroke-dasharray="1 1.2" stroke-linecap="round"/>`);
+        }
+    }
+    pos.forEach(p => lines.push(`<line x1="50" y1="50" x2="${f1(p.x)}" y2="${f1(p.y)}" stroke="#fff" stroke-opacity=".4" stroke-width="${(0.35 + 0.9 * p.b.count / maxC).toFixed(2)}" stroke-linecap="round"/>`));
+    const node = (x, y, d, inside, delay, label = '') =>
+        `<div class="w-in" style="--d:${delay}s;position:absolute;left:${f1(x - d / 2)}%;top:${f1(y - d / 2)}%;width:${d}%;aspect-ratio:1">${inside}` +
+        (label ? `<span style="position:absolute;top:100%;left:-60%;width:220%;margin-top:2px;text-align:center;font-size:10px;font-weight:800;line-height:1.1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 1px 3px rgba(0,0,0,.55)">${escapeHtml(label)}</span>` : '') + `</div>`;
+    return `<div style="position:relative;width:min(100%,46vh,380px);aspect-ratio:1;margin:8px auto 4px">` +
+        `<svg class="w-in" style="--d:.15s;position:absolute;inset:0;width:100%;height:100%" viewBox="0 0 100 100" aria-hidden="true">${lines.join('')}</svg>` +
+        node(50, 50, 15, `<div style="width:100%;height:100%;border-radius:50%;background:#fff;color:#312e81;display:flex;align-items:center;justify-content:center;font-weight:900;font-size:clamp(11px,3.4vw,16px)">You</div>`, .1) +
+        pos.map((p, i) => node(p.x, p.y, p.d, buddyAvatar(p.b, '100%', 'clamp(10px,3.4vw,18px)', i === 0), (.25 + i * .06).toFixed(2), p.b.name.split(/\s+/)[0])).join('') +
+        `</div>`;
+}
 
 // Full-bleed artist image behind the slide, set from JS (see setBg)
 const bgLayer = (id, opacity = .5) =>
@@ -305,30 +485,7 @@ function buildSlides(d, col) {
             sub(`show${d.shows === 1 ? '' : 's'} this year.`) + `</div>`,
     });
 
-    // 2. The spread — artist count with a row of faces
-    const showFresh = d.firstTimerList.length >= MIN_FIRST_TIMERS_SLIDE;
-    slides.push({
-        bg: 'linear-gradient(160deg,#065f46,#0d9488)',
-        html: () => eyebrow('The spread') + headline(`${plural(d.artists, 'different artist')}.`) +
-            avatarRow(d.artistList.filter(a => imgList(a.gig).length), 'spread', 52, 7) +
-            sub(`across <b>${plural(d.venues, 'venue')}</b>.`, .4) +
-            (!showFresh && d.firstTimerList.length ? sub(`<b>${d.firstTimerList.length}</b> first-timer${d.firstTimerList.length === 1 ? '' : 's'} for you.`, .5) : ''),
-    });
-
-    // 3. Fresh faces — artists seen for the first time this year
-    if (showFresh) {
-        slides.push({
-            bg: 'linear-gradient(160deg,#6d28d9,#a21caf)',
-            html: () => eyebrow('Fresh faces') + headline(`${d.firstTimerList.length} artists new to you.`) +
-                `<div class="w-in" style="--d:.25s;display:grid;grid-template-columns:repeat(4,1fr);gap:12px 8px;margin-top:4px">` +
-                d.firstTimerList.slice(0, 8).map(a =>
-                    `<div style="display:flex;flex-direction:column;align-items:center;gap:6px;min-width:0">${avatar(a.gig, 'fresh', 64)}` +
-                    `<span style="font-size:10px;font-weight:700;opacity:.9;text-align:center;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(a.name)}</span></div>`).join('') + `</div>` +
-                (d.firstTimerList.length > 8 ? sub(`+${d.firstTimerList.length - 8} more`, .5) : ''),
-        });
-    }
-
-    // 4. Throwback: more / fewer guess (only when there is a previous year to compare)
+    // 2. Throwback: more / fewer / same guess — sits before 'The spread' so that slide can't give the answer away (only when there is a previous year to compare)
     if (d.prevArtists > 0) {
         slides.push({
             bg: 'linear-gradient(160deg,#92400e,#d97706 70%,#f59e0b)',
@@ -336,14 +493,14 @@ function buildSlides(d, col) {
             html: () => eyebrow('Throwback') +
                 headline(`In ${d.year - 1} you saw <u style="text-decoration-thickness:3px">${d.prevArtists}</u> different artist${d.prevArtists === 1 ? '' : 's'}.`) +
                 `<div id="w-guess-box">` +
-                sub('This year… did you see more or fewer?', .3) +
-                `<div class="w-in" style="--d:.45s">${pill('More', 'data-guess="more"')}${pill('Fewer', 'data-guess="fewer"')}</div></div>`,
+                sub('This year… did you see more, fewer or the same?', .3) +
+                `<div class="w-in" style="--d:.45s">${pill('More', 'data-guess="more"')}${pill('Same', 'data-guess="same"')}${pill('Fewer', 'data-guess="fewer"')}</div></div>`,
             after: (stage, ctx) => {
                 const box = stage.querySelector('#w-guess-box');
                 const reveal = (guess) => {
                     const diff = d.artists - d.prevArtists;
                     const actual = diff > 0 ? 'more' : diff < 0 ? 'fewer' : 'same';
-                    const title = actual === 'same' ? 'Dead heat!' : guess === actual ? 'Called it.' : 'Not quite.';
+                    const title = guess === actual ? (actual === 'same' ? 'Dead heat — called it.' : 'Called it.') : (actual === 'same' ? 'Not quite — a dead heat!' : 'Not quite.');
                     const note  = actual === 'same' ? `Exactly ${d.artists} both years.` : `${diff > 0 ? '+' : ''}${diff} vs ${d.year - 1}`;
                     box.innerHTML =
                         `<p class="w-in" style="--d:0s;font-size:22px;font-weight:900;margin:0 0 4px">${title}</p>` +
@@ -357,6 +514,29 @@ function buildSlides(d, col) {
                     b.onclick = () => { ctx.state.guess = b.dataset.guess; reveal(ctx.state.guess); };
                 });
             },
+        });
+    }
+
+    // 3. The spread — artist count with a row of faces
+    const showFresh = d.firstTimerList.length >= MIN_FIRST_TIMERS_SLIDE;
+    slides.push({
+        bg: 'linear-gradient(160deg,#065f46,#0d9488)',
+        html: () => eyebrow('The spread') + headline(`${plural(d.artists, 'different artist')}.`) +
+            avatarCloud(d.actList.filter(a => imgList(a.gig).length), 'spread', 40, 24) +
+            sub(`across <b>${plural(d.venues, 'venue')}</b>.`, .4) +
+            (!showFresh && d.firstTimerList.length ? sub(`<b>${d.firstTimerList.length}</b> first-timer${d.firstTimerList.length === 1 ? '' : 's'} for you.`, .5) : ''),
+    });
+
+    // 4. Fresh faces — artists seen for the first time this year
+    if (showFresh) {
+        slides.push({
+            bg: 'linear-gradient(160deg,#6d28d9,#a21caf)',
+            html: () => eyebrow('Fresh faces') + headline(`${d.firstTimerList.length} artists new to you.`) +
+                `<div class="w-in" style="--d:.25s;display:grid;grid-template-columns:repeat(4,1fr);gap:12px 8px;margin-top:4px">` +
+                d.firstTimerList.slice(0, 12).map(a =>
+                    `<div style="display:flex;flex-direction:column;align-items:center;gap:6px;min-width:0">${avatar(a.gig, 'fresh', 64)}` +
+                    `<span style="font-size:10px;font-weight:700;opacity:.9;text-align:center;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(a.name)}</span></div>`).join('') + `</div>` +
+                (d.firstTimerList.length > 12 ? sub(`+${d.firstTimerList.length - 12} more`, .5) : ''),
         });
     }
 
@@ -432,6 +612,32 @@ function buildSlides(d, col) {
                 d.months.map((c, i) => `<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;height:100%;justify-content:flex-end">` +
                     `<div style="width:100%;height:${Math.round((c / max) * 100)}%;min-height:${c ? 4 : 0}px;background:${i === d.busiestIdx ? '#fff' : 'rgba(255,255,255,.35)'};border-radius:4px"></div>` +
                     `<span style="font-size:9px;font-weight:800;opacity:.8">${MONTHS[i][0]}</span></div>`).join('') + `</div>`,
+        });
+    }
+
+    // 7b. Buddies — your top buddy, then everyone you went with as a connected web
+    if (d.buddies.length) {
+        const top = d.buddies[0];
+        const seenBands = new Set();
+        const together = top.gigs.map(g => ({ name: g.Band, gig: g }))
+            .filter(x => imgList(x.gig).length && !seenBands.has(x.name) && seenBands.add(x.name));
+        slides.push({
+            bg: 'linear-gradient(160deg,#1e3a8a,#4f46e5 60%,#7c3aed)',
+            html: () => eyebrow('Your gig buddy') +
+                `<div class="w-in" style="--d:.1s;margin:0 0 14px">${buddyAvatar(top, '112px', '44px', true)}</div>` +
+                headline(escapeHtml(top.name), .2) +
+                sub(`${top.count === 1 ? 'One show' : plural(top.count, 'show')} together this year.`, .35) +
+                (top.allTime > top.count ? sub(`<b>${top.allTime}</b> altogether.`, .45) : '') +
+                (together.length ? sub('You saw…', .55) + avatarRow(together, 'buddy', 44, 6) : ''),
+        });
+    }
+    if (d.buddies.length >= 3) {
+        const crew = d.buddies.slice(0, 12), extra = d.buddies.length - crew.length;
+        slides.push({
+            bg: 'linear-gradient(160deg,#312e81,#6d28d9 60%,#be185d)',
+            html: () => eyebrow('Your gig crew') + headline(`${d.buddies.length} gig buddies.`) +
+                buddyNetwork(crew) +
+                sub(`Lines join people who were at the same shows${extra > 0 ? ` · +${extra} more` : ''}.`, .9),
         });
     }
 
@@ -606,6 +812,8 @@ export function closeWrapped() {
 export async function openWrapped(year, all = window.journalData) {
     if (_opening) return;
     year = year || seasonYear() || new Date().getFullYear();
+    // Support/lineup act photos come from the artists table; usually prefetched by the banner, never hold the story up
+    await Promise.race([loadActImages(year, all), new Promise(r => setTimeout(r, 2500))]);
     const data = computeWrapped(year, all);
     if (data.shows < MIN_SHOWS) {
         window.showToast?.(`Wrapped unlocks at ${MIN_SHOWS} shows in a year`, 'info');
@@ -667,6 +875,7 @@ export function initWrappedBanner(all) {
     if (!anchor?.parentElement) return;
 
     loadCollection(year);   // prefetch so the collection slide is ready on tap
+    loadActImages(year, all);   // ...and support/lineup act photos for the avatar slides
 
     const seen = hasSeen(year);
     const banner = document.createElement('button');
