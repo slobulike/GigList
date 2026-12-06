@@ -17,8 +17,8 @@ import { escapeHtml, parseDate, parseActList, normalizeArtist, isFestivalRow } f
 import { supabase } from './supabase.js';
 import { getCompanionsForGig } from './data.js';
 
-const MIN_SHOWS  = 5;                 // shows needed in the year to unlock Wrapped
-const MIN_FIRST_TIMERS_SLIDE = 3;     // "fresh faces" slide needs at least this many
+const MIN_SHOWS  = 1;                 // shows needed in the year to unlock Wrapped
+const MIN_FIRST_TIMERS_SLIDE = 1;     // "fresh faces" slide needs at least this many
 const BANNER_ID  = 'wrapped-banner';
 const OVERLAY_ID = 'wrapped-overlay';
 const MONTHS      = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];

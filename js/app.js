@@ -1,8 +1,8 @@
 /**
  * GigList Core Engine
- * v10.6.2 — 2026-12-04
+ * v10.6.3 — 2026-12-04
  * ------------------------------------------------------------------
- * ✅ GigList Wrapped - added support and festival lineup artists to stats, added buddies slides
+ * ✅ GigList Wrapped - set show requirement to 1
  * ------------------------------------------------------------------
  */
 
@@ -46,7 +46,7 @@ import { syncPushSubscription, initPushUI } from './modules/push.js';
 // Expose on window so profile.js can call it without a direct import
 window.checkNudgeTrigger = checkNudgeTrigger;
 
-const APP_VERSION = "10.6.2";
+const APP_VERSION = "10.6.3";
 
 // Columns of profiles that the app is allowed to read (see the column grants
 // in Supabase). home_lat / home_lng / home_label are deliberately excluded:
