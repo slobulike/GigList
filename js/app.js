@@ -1,8 +1,8 @@
 /**
  * GigList Core Engine
- * v10.6.3 — 2026-12-04
+ * v10.6.4 — 2026-12-06
  * ------------------------------------------------------------------
- * ✅ GigList Wrapped - set show requirement to 1
+ * ✅ GigList Wrapped - "Share my year" summary card, public share links (admin only), copy fixes for 1-show years
  * ------------------------------------------------------------------
  */
 
@@ -46,7 +46,7 @@ import { syncPushSubscription, initPushUI } from './modules/push.js';
 // Expose on window so profile.js can call it without a direct import
 window.checkNudgeTrigger = checkNudgeTrigger;
 
-const APP_VERSION = "10.6.3";
+const APP_VERSION = "10.6.4";
 
 // Columns of profiles that the app is allowed to read (see the column grants
 // in Supabase). home_lat / home_lng / home_label are deliberately excluded:
@@ -819,7 +819,9 @@ function refreshUI() {
 
     // ── Wrapped banner ────────────────────────────────────────────────────
     if (currentUser?.Type === 'Personal' && !window.isBandMode) {
-    import('./modules/wrapped.js').then(m => m.initWrappedBanner(window.journalData));
+        import('./modules/wrapped.js')
+            .then(m => m.initWrappedBanner(window.journalData))
+            .catch(e => console.warn('[Wrapped] unavailable:', e?.message || e));   // e.g. offline before it was cached
     }
 
     // ── Tip explore card ──────────────────────────────────────────────────────

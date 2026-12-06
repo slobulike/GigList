@@ -2,7 +2,7 @@
 // Gig List — Service Worker
 // ─────────────────────────────────────────────────────────────────────────────
 
-const CACHE_NAME = 'gig-list-v18';
+const CACHE_NAME = 'gig-list-v19';
 const APP_BASE   = '/GigList/';
 const APP_ROOT   = APP_BASE + 'vault.html';
 
@@ -72,6 +72,8 @@ const ASSETS = [
   './js/modules/utils.js',   // imported directly by index.html (escapeHtml)
   './js/modules/weezer-wednesday.js',
   './js/modules/wishlist.js',
+  './js/modules/wrapped.js',
+  './js/modules/wrapped-card.js',
   './manifest.json',
   './data/users.csv',
   './data/venues.csv',

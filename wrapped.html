@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>GigList Wrapped</title>
+    <meta name="robots" content="noindex">
+    <meta name="referrer" content="no-referrer">
+
+    <link rel="icon" type="image/png" href="assets/icon-512.png">
+    <link rel="apple-touch-icon" href="assets/icon-512.png">
+
+    <!-- Generic tags: shared links go via the giglist-share Worker (/w/<token>), which serves story-specific ones -->
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="A year in gigs on GigList">
+    <meta property="og:description" content="Every show, setlist and ticket stub — wrapped up on GigList.">
+    <meta property="og:image" content="https://slobulike.github.io/GigList/assets/og-preview.png">
+    <meta property="og:site_name" content="Gig List">
+    <meta name="twitter:card" content="summary_large_image">
+
+    <style>
+        html, body { margin: 0; height: 100%; background: #312e81; color: #fff;
+                     font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+        #w-msg { min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+                 text-align: center; padding: 24px; box-sizing: border-box; font-weight: 700; font-size: 17px;
+                 background: linear-gradient(160deg, #4338ca, #7c3aed 60%, #db2777); }
+    </style>
+</head>
+<body>
+<div id="w-msg">Loading…</div>
+
+<!-- Viewer mode: plays a saved snapshot only (get_wrapped_share); never reads journals -->
+<script type="module">
+    import { openSharedWrapped } from './js/modules/wrapped.js';
+    openSharedWrapped(new URLSearchParams(window.location.search).get('t') || '');
+</script>
+</body>
+</html>
