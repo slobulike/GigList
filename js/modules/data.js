@@ -14,10 +14,10 @@ export const deriveType = (gig) => {
 
     const venueLower = (gig.OfficialVenue || "").toLowerCase();
 
-    const tvKeywords = ['jimmy', 'top of the pops', 'snl', 'letterman', 'tonight show', 'tiringo', 'mtv'];
+    const tvKeywords = ['jimmy', 'top of the pops', 'snl', 'letterman', 'tonight show', 'tiringo', 'mtv', 'today show', 'apple'];
     if (tvKeywords.some(key => venueLower.includes(key))) return "TV";
 
-    const festKeywords = ['fest', 'park', 'field', 'weekend', 'glastonbury', 'reading', 'leeds'];
+    const festKeywords = ['fest', 'park', 'field', 'weekend', 'glastonbury', 'reading', 'leeds', 'slam dunk'];
     if (festKeywords.some(key => venueLower.includes(key))) return "Festival";
 
     return "Headline";

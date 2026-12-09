@@ -9,32 +9,16 @@
  *   initWrappedBanner(journalData)  — call from refreshUI(); idempotent
  *   openWrapped(year)               — open the story for any year (also on window)
  *
- *   openSharedWrapped(token)        — wrapped.html: play someone's shared story (viewer mode)
- *
- * Sharing
- *   • "Share my year" (everyone) → a static summary card image (wrapped-card.js).
- *   • "Share public link" (admins only, enforced by the save_wrapped_share RPC) →
- *     saves a SNAPSHOT of the story (toSnapshot) to wrapped_shares and shares
- *     /w/<token> via the giglist-share Worker. The viewer never reads journals:
- *     it replays the snapshot, re-validated by fromSnapshot. Buddies and the
- *     next show are never put in a snapshot.
- *
  * Testing: add ?wrapped=2025 to the URL to force the banner for that year,
  * or run window.openWrapped(2025) in the console.
  */
 
-import { escapeHtml, parseDate, parseActList, normalizeArtist, isFestivalRow } from './utils.js';
+import { escapeHtml, parseDate, parseActList, normalizeArtist, isFestivalRow, countryToFlag } from './utils.js';
 import { supabase } from './supabase.js';
-import { getCompanionsForGig } from './data.js';
-import { SHARE_BASE, shareShow } from './share-link.js';
+import { getCompanionsForGig, loadPerformances, deriveType } from './data.js';
 
-const APP_BASE = 'https://slobulike.github.io/GigList/';
-const SNAPSHOT_PHOTO_TTL = 60 * 60 * 24 * 365;   // collection photos in a shared link: 1 year
-const COL_SIGN_TTL = 60 * 60 * 24;               // same 24 h TTL collection.js uses for the shared cache
-const COL_CACHE_MAX_AGE = 20 * 60 * 60 * 1000;   // refetch well before those URLs expire
-
-const MIN_SHOWS  = 1;                 // shows needed in the year to unlock Wrapped
-const MIN_FIRST_TIMERS_SLIDE = 1;     // "fresh faces" slide needs at least this many
+const MIN_SHOWS  = 5;                 // shows needed in the year to unlock Wrapped
+const MIN_FIRST_TIMERS_SLIDE = 3;     // "fresh faces" slide needs at least this many
 const BANNER_ID  = 'wrapped-banner';
 const OVERLAY_ID = 'wrapped-overlay';
 const MONTHS      = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
@@ -95,7 +79,6 @@ function ensureLeaflet() {
         });
         script.addEventListener('load',  () => (window.L ? resolve() : fail()), { once: true });
         script.addEventListener('error', fail, { once: true });
-        setTimeout(() => (window.L ? resolve() : fail()), 10000);   // an existing tag that already failed never fires again
         if (!existing) document.head.appendChild(script);
     }).catch((err) => { _leafletPromise = null; throw err; });
     return _leafletPromise;
@@ -167,8 +150,7 @@ function computeWrapped(year, all) {
     const byArtist = new Map();
     gigs.forEach(g => {
         if (!g.Band) return;
-        // A festival counts here by its name on purpose ("seen most" can be a festival you go back to)
-        const a = byArtist.get(g.Band) || { name: g.Band, count: 0, gig: g, festival: isFestivalRow(g) };
+        const a = byArtist.get(g.Band) || { name: g.Band, count: 0, gig: g };
         a.count++;
         if (!imgList(a.gig).length && imgList(g).length) a.gig = g;
         byArtist.set(g.Band, a);
@@ -316,13 +298,10 @@ function computeWrapped(year, all) {
 
 // Collection additions for the year. acquired_date is "YYYY-MM" or "YYYY".
 // Fetched here (the app's eager collection fetch doesn't include acquired_date)
-// and cached per year, so the banner can prefetch it. Photo URLs are signed for
-// 24 h (the TTL collection.js assumes for window._colSignedUrlCache), and the
-// per-year entry is dropped after 20 h so a long-open tab never shows dead links.
-const _colCache = new Map();   // year -> { at, p }
+// and cached per year, so the banner can prefetch it.
+const _colCache = new Map();
 function loadCollection(year) {
-    const hit = _colCache.get(year);
-    if (hit && Date.now() - hit.at < COL_CACHE_MAX_AGE) return hit.p;
+    if (_colCache.has(year)) return _colCache.get(year);
     const p = (async () => {
         try {
             let uid = window.currentUser?.id;
@@ -343,7 +322,7 @@ function loadCollection(year) {
             paths.forEach(p2 => { if (cache?.has(p2)) urls[p2] = cache.get(p2); });
             const todo = paths.filter(p2 => !urls[p2]);
             for (let i = 0; i < todo.length; i += 100) {
-                const { data: signed } = await supabase.storage.from('collection-photos').createSignedUrls(todo.slice(i, i + 100), COL_SIGN_TTL);
+                const { data: signed } = await supabase.storage.from('collection-photos').createSignedUrls(todo.slice(i, i + 100), 3600);
                 (signed || []).forEach(s => {
                     if (s.signedUrl) { urls[s.path] = s.signedUrl; if (cache && !cache.has(s.path)) cache.set(s.path, s.signedUrl); }
                 });
@@ -351,132 +330,11 @@ function loadCollection(year) {
             return { items, urls };
         } catch (e) {
             console.warn('[Wrapped] collection load failed:', e?.message || e);
-            _colCache.delete(year);   // allow a retry next time
             return null;
         }
     })();
-    _colCache.set(year, { at: Date.now(), p });
+    _colCache.set(year, p);
     return p;
-}
-
-// Venue row for the venue slide / snapshot: the app's loaded venue, else a lookup by id
-async function venueRowFor(v) {
-    let row = window.resolveVenue?.(v.gig) || null;
-    const id = row?.id ?? v.gig?.venue_id ?? null;
-    if ((!row || row.latitude == null) && id != null) {
-        try {
-            const { data } = await supabase.from('venues')
-                .select('id, official_name, city, country, latitude, longitude, capacity')
-                .eq('id', Number(id)).maybeSingle();
-            if (data) row = data;
-        } catch { /* facts are optional */ }
-    }
-    return row;
-}
-
-// ─── SNAPSHOTS (shared links) ────────────────────────────────────────────────
-// A shared link replays a frozen copy of the computed story, never live journals.
-// Only what the slides show goes in: counts, names, artist image URLs, the top
-// venue's public facts and (re-signed for a year) up to 20 collection covers.
-// Never: buddies, the next show, journal keys, notes or anything else per-gig.
-const slimGig = (g) => ({
-    Band: String(g?.Band || '').slice(0, 120),
-    ArtistImages: (g?.ArtistImages?.length ? g.ArtistImages : [g?.SpotifyImageUrl]).map(cleanUrl).filter(Boolean).slice(0, 4),
-    LineupImages: (g?.LineupImages || []).map(i => ({ name: String(i?.name || '').slice(0, 120), url: cleanUrl(i?.url) })).filter(i => i.url).slice(0, 9),
-});
-const slimAct = (a) => ({ name: a.name, gig: slimGig(a.gig) });
-
-async function toSnapshot(d, col) {
-    const me = window.currentUser || {};
-    const spread = d.actList.filter(a => imgList(a.gig).length);
-    const vRow = d.venue ? await venueRowFor(d.venue) : null;
-
-    let collection = null;
-    if (col?.items?.length) {
-        const sorted = [...col.items].sort((a, b) => Number(!!col.urls[b.photos?.[0]]) - Number(!!col.urls[a.photos?.[0]]));
-        const coverPaths = sorted.slice(0, 20).map(i => i.photos?.[0]).filter(p => p && col.urls[p]);
-        const urls = {};
-        if (coverPaths.length) {
-            const { data: signed } = await supabase.storage.from('collection-photos').createSignedUrls(coverPaths, SNAPSHOT_PHOTO_TTL);
-            (signed || []).forEach(s => { if (s.signedUrl) urls[s.path] = s.signedUrl; });
-        }
-        // Opaque photo ids, so storage paths aren't repeated in the payload
-        const ids = new Map(coverPaths.filter(p => urls[p]).map((p, i) => [p, `p${i}`]));
-        collection = {
-            items: sorted.slice(0, 500).map(i => ({
-                band_name: i.band_name ? String(i.band_name).slice(0, 120) : null,
-                hero_color: safeColor(i.hero_color),
-                photos: ids.has(i.photos?.[0]) ? [ids.get(i.photos[0])] : [],
-            })),
-            count: col.items.length,
-            urls: Object.fromEntries([...ids].map(([p, id]) => [id, urls[p]])),
-        };
-    }
-
-    return {
-        v: 1,
-        owner: String(me.display_name || me.username || 'A GigList fan').slice(0, 40),
-        year: d.year, shows: d.shows, artists: d.artists, venues: d.venues, prevArtists: d.prevArtists,
-        artistList: d.artistList.slice(0, 12).map(slimAct),
-        actList: spread.slice(0, 24).map(slimAct), spreadTotal: spread.length,
-        firstTimerList: d.firstTimerList.slice(0, 12).map(slimAct), firstTimerCount: d.firstTimerList.length,
-        top: d.top && { name: d.top.name, count: d.top.count, allTime: d.top.allTime, firstYear: d.top.firstYear,
-                        festival: !!d.top.festival, gig: slimGig(d.top.gig) },
-        venue: d.venue && { name: d.venue.name, shows: d.venue.shows, allTime: d.venue.allTime, firstYear: d.venue.firstYear,
-                            row: vRow && { city: vRow.city || null, country: vRow.country || null,
-                                           latitude: vRow.latitude ?? null, longitude: vRow.longitude ?? null,
-                                           capacity: vRow.capacity ?? null } },
-        months: d.months, busiestIdx: d.busiestIdx, busiestCount: d.busiestCount,
-        monthArtists: d.monthArtists.filter(a => imgList(a.gig).length).slice(0, 6).map(slimAct),
-        collection,
-    };
-}
-
-// Rebuild a story from a stored snapshot. The payload is treated as untrusted:
-// every number is coerced (several are interpolated into HTML unescaped), every
-// string capped, every URL re-checked, colours whitelisted.
-function fromSnapshot(raw) {
-    if (!raw || typeof raw !== 'object' || raw.v !== 1) return null;
-    const num  = (x, max = 1e6) => { const n = Math.floor(Number(x)); return Number.isFinite(n) && n > 0 ? Math.min(n, max) : 0; };
-    const str  = (x, max = 120) => (x == null ? '' : String(x).slice(0, max));
-    const arr  = (x) => (Array.isArray(x) ? x : []);
-    const gig  = (g) => ({
-        Band: str(g?.Band),
-        ArtistImages: arr(g?.ArtistImages).map(cleanUrl).filter(Boolean).slice(0, 4),
-        LineupImages: arr(g?.LineupImages).map(i => ({ name: str(i?.name), url: cleanUrl(i?.url) })).filter(i => i.url).slice(0, 9),
-    });
-    const acts = (x, max) => arr(x).slice(0, max).map(a => ({ name: str(a?.name), gig: gig(a?.gig) })).filter(a => a.name);
-    const year = num(raw.year, 3000);
-    if (!year) return null;
-    const months = Array.from({ length: 12 }, (_, i) => num(arr(raw.months)[i], 1000));
-    const busiestIdx = Math.min(11, num(raw.busiestIdx, 11));
-    const t = raw.top, v = raw.venue, c = raw.collection, r = v?.row;
-    const coord = (x, lim) => { const n = parseFloat(x); return Number.isFinite(n) && Math.abs(n) <= lim ? n : null; };
-    return {
-        viewer: true, owner: str(raw.owner, 40) || 'A GigList fan',
-        year, shows: num(raw.shows), artists: num(raw.artists), venues: num(raw.venues), prevArtists: num(raw.prevArtists),
-        buddies: [], upcoming: null,
-        artistList: acts(raw.artistList, 12),
-        actList: acts(raw.actList, 24), spreadTotal: num(raw.spreadTotal),
-        firstTimerList: acts(raw.firstTimerList, 12), firstTimerCount: num(raw.firstTimerCount),
-        top: t && str(t.name) ? { name: str(t.name), count: num(t.count), allTime: num(t.allTime), firstYear: num(t.firstYear, 3000),
-                                  festival: t.festival === true, gig: gig(t.gig) } : null,
-        venue: v && str(v.name) ? { name: str(v.name), shows: num(v.shows), allTime: num(v.allTime), firstYear: num(v.firstYear, 3000),
-                                    gig: {}, row: r ? { city: str(r.city, 80), country: str(r.country, 80), capacity: str(r.capacity, 20),
-                                                        latitude: coord(r.latitude, 90), longitude: coord(r.longitude, 180) } : null } : null,
-        months, busiestIdx, busiestCount: months[busiestIdx],
-        monthArtists: acts(raw.monthArtists, 6),
-        collection: c && arr(c.items).length ? {
-            items: arr(c.items).slice(0, 500).map(i => ({
-                band_name: i?.band_name ? str(i.band_name) : null,
-                hero_color: safeColor(i?.hero_color),
-                photos: /^p\d{1,2}$/.test(i?.photos?.[0]) ? [i.photos[0]] : [],
-            })),
-            count: num(c.count, 100000),
-            urls: Object.fromEntries(Object.entries(c.urls && typeof c.urls === 'object' ? c.urls : {})
-                .filter(([k, u]) => /^p\d{1,2}$/.test(k) && cleanUrl(u)).map(([k, u]) => [k, cleanUrl(u)])),
-        } : null,
-    };
 }
 
 // ─── SLIDE HELPERS ───────────────────────────────────────────────────────────
@@ -487,18 +345,6 @@ const sub      = (t, d = .3) => `<p class="w-in" style="--d:${d}s;font-size:16px
 const pill     = (label, attrs = '') => `<button type="button" ${attrs} style="background:#fff;color:#111827;border:0;border-radius:999px;padding:14px 26px;font-size:14px;font-weight:900;letter-spacing:.04em;text-transform:uppercase;cursor:pointer;margin:6px 8px 0 0">${label}</button>`;
 const plural   = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const chip     = (t) => `<span style="background:rgba(255,255,255,.14);border-radius:999px;padding:6px 12px;font-size:12px;font-weight:700">${escapeHtml(t)}</span>`;
-const linkBtn  = (label, attrs = '') => `<button type="button" ${attrs} style="background:none;border:0;color:#fff;opacity:.85;text-decoration:underline;text-underline-offset:3px;font-size:13px;font-weight:700;cursor:pointer;padding:8px 4px;margin:4px 10px 0 0">${label}</button>`;
-// Collection hero colours land in a style attribute: hex only
-const safeColor = (c) => (typeof c === 'string' && /^#[0-9a-f]{3,8}$/i.test(c.trim()) ? c.trim() : '#1e293b');
-
-// Your own story talks to "you"; a shared story names its owner. V = plain text
-// (for eyebrow/chip, which escape), H = HTML-escaped (for headline/sub, which don't).
-function voices(d) {
-    const n = d.viewer ? d.owner : null;
-    const V = n ? { You: n, you: n, Your: `${n}’s`, your: `${n}’s` } : { You: 'You', you: 'you', Your: 'Your', your: 'your' };
-    const H = Object.fromEntries(Object.entries(V).map(([k, x]) => [k, escapeHtml(x)]));
-    return { V, H };
-}
 
 // Circular artist image (falls back to an initial)
 const avatar = (g, seed, px) => {
@@ -514,8 +360,8 @@ const avatarRow = (list, seed, px, max) =>
 
 // Dense, wrapping cloud of avatars (for slides where the point is "lots of them").
 // Past `max` the last tile becomes a "+N" chip rather than silently dropping the rest.
-const avatarCloud = (list, seed, px, max, total = list.length) => {
-    const shown = list.slice(0, max), rest = Math.max(0, total - shown.length);
+const avatarCloud = (list, seed, px, max) => {
+    const shown = list.slice(0, max), rest = list.length - shown.length;
     return `<div style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 14px">` +
         shown.map((a, i) => `<span class="w-in" title="${escapeHtml(a.name)}" style="--d:${(.25 + i * .025).toFixed(3)}s">${avatar(a.gig, seed, px)}</span>`).join('') +
         (rest > 0 ? `<span class="w-in" style="--d:${(.25 + shown.length * .025).toFixed(3)}s;width:${px}px;height:${px}px;border-radius:50%;border:2px solid rgba(255,255,255,.6);box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;font-weight:900;font-size:${Math.round(px / 3)}px">+${rest}</span>` : '') +
@@ -625,7 +471,6 @@ const formatCapacity = (raw) => {
 // ─── SLIDES ──────────────────────────────────────────────────────────────────
 function buildSlides(d, col) {
     const slides = [];
-    const { V, H } = voices(d);
 
     // 1. Intro — a faint mosaic of the year's artists behind the number
     const mosaic = d.artistList.slice(0, 12).map(a => pickImg(a.gig, 'mosaic')).filter(Boolean);
@@ -636,8 +481,7 @@ function buildSlides(d, col) {
               mosaic.map(u => `<img src="${escapeHtml(u)}" alt="" style="width:100%;height:100%;object-fit:cover">`).join('') + `</div>` +
               `<div style="position:absolute;inset:0;background:linear-gradient(to top,rgba(30,10,80,.75),rgba(30,10,80,.1) 70%)"></div>`
             : '') +
-            `<div style="position:relative">` + eyebrow(d.viewer ? `${V.Your} ${d.year} in gigs` : `${d.year} in gigs`) +
-            headline(`${H.You} went to`, .05) + bigNum(d.shows) +
+            `<div style="position:relative">` + eyebrow(`${d.year} in gigs`) + headline('You went to', .05) + bigNum(d.shows) +
             sub(`show${d.shows === 1 ? '' : 's'} this year.`) + `</div>`,
     });
 
@@ -647,9 +491,9 @@ function buildSlides(d, col) {
             bg: 'linear-gradient(160deg,#92400e,#d97706 70%,#f59e0b)',
             gate: (ctx) => ctx.state.guess !== undefined,
             html: () => eyebrow('Throwback') +
-                headline(`In ${d.year - 1} ${H.you} saw <u style="text-decoration-thickness:3px">${d.prevArtists}</u> different artist${d.prevArtists === 1 ? '' : 's'}.`) +
+                headline(`In ${d.year - 1} you saw <u style="text-decoration-thickness:3px">${d.prevArtists}</u> different artist${d.prevArtists === 1 ? '' : 's'}.`) +
                 `<div id="w-guess-box">` +
-                sub(`This year… did ${H.you} see more, fewer or the same?`, .3) +
+                sub('This year… did you see more, fewer or the same?', .3) +
                 `<div class="w-in" style="--d:.45s">${pill('More', 'data-guess="more"')}${pill('Same', 'data-guess="same"')}${pill('Fewer', 'data-guess="fewer"')}</div></div>`,
             after: (stage, ctx) => {
                 const box = stage.querySelector('#w-guess-box');
@@ -661,7 +505,7 @@ function buildSlides(d, col) {
                     box.innerHTML =
                         `<p class="w-in" style="--d:0s;font-size:22px;font-weight:900;margin:0 0 4px">${title}</p>` +
                         `<p class="w-in" data-count="${d.artists}" style="--d:.1s;font-size:clamp(72px,24vw,120px);font-weight:900;line-height:1;letter-spacing:-.04em;margin:0">0</p>` +
-                        sub(`artist${d.artists === 1 ? '' : 's'} in ${d.year} · ${note}`, .25) +
+                        sub(`artists in ${d.year} · ${note}`, .25) +
                         `<p class="w-in" style="--d:.8s;font-size:12px;opacity:.7;margin-top:18px">Tap to continue</p>`;
                     countUp(box);
                 };
@@ -674,57 +518,48 @@ function buildSlides(d, col) {
     }
 
     // 3. The spread — artist count with a row of faces
-    const ftCount = d.firstTimerCount ?? d.firstTimerList.length;
-    const showFresh = ftCount >= MIN_FIRST_TIMERS_SLIDE;
-    const spread = d.actList.filter(a => imgList(a.gig).length);
+    const showFresh = d.firstTimerList.length >= MIN_FIRST_TIMERS_SLIDE;
     slides.push({
         bg: 'linear-gradient(160deg,#065f46,#0d9488)',
         html: () => eyebrow('The spread') + headline(`${plural(d.artists, 'different artist')}.`) +
-            avatarCloud(spread, 'spread', 40, 24, d.spreadTotal ?? spread.length) +
+            avatarCloud(d.actList.filter(a => imgList(a.gig).length), 'spread', 40, 24) +
             sub(`across <b>${plural(d.venues, 'venue')}</b>.`, .4) +
-            (!showFresh && ftCount ? sub(`<b>${ftCount}</b> first-timer${ftCount === 1 ? '' : 's'} for ${H.you}.`, .5) : ''),
+            (!showFresh && d.firstTimerList.length ? sub(`<b>${d.firstTimerList.length}</b> first-timer${d.firstTimerList.length === 1 ? '' : 's'} for you.`, .5) : ''),
     });
 
     // 4. Fresh faces — artists seen for the first time this year
     if (showFresh) {
         slides.push({
             bg: 'linear-gradient(160deg,#6d28d9,#a21caf)',
-            html: () => eyebrow('Fresh faces') +
-                headline(ftCount === 1 ? `1 artist new to ${H.you}.` : `${ftCount} artists new to ${H.you}.`) +
+            html: () => eyebrow('Fresh faces') + headline(`${d.firstTimerList.length} artists new to you.`) +
                 `<div class="w-in" style="--d:.25s;display:grid;grid-template-columns:repeat(4,1fr);gap:12px 8px;margin-top:4px">` +
                 d.firstTimerList.slice(0, 12).map(a =>
                     `<div style="display:flex;flex-direction:column;align-items:center;gap:6px;min-width:0">${avatar(a.gig, 'fresh', 64)}` +
                     `<span style="font-size:10px;font-weight:700;opacity:.9;text-align:center;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(a.name)}</span></div>`).join('') + `</div>` +
-                (ftCount > 12 ? sub(`+${ftCount - 12} more`, .5) : ''),
+                (d.firstTimerList.length > 12 ? sub(`+${d.firstTimerList.length - 12} more`, .5) : ''),
         });
     }
 
-    // 5. Top artist (or festival — "seen most" can legitimately be a festival you keep going back to)
+    // 5. Top artist
     if (d.top) {
-        const t = d.top;
-        const verb = t.festival ? 'Went' : 'Seen';
         slides.push({
             bg: 'linear-gradient(160deg,#111827,#0b1220)',
-            html: () => bgLayer('w-bgimg', .6) + `<div style="position:relative">` +
-                eyebrow(t.allTime > t.count ? 'An old favourite' : (t.festival ? `${V.Your} festival of the year` : `${V.Your} top artist`)) +
-                `<h2 class="w-in" style="--d:.1s;font-size:clamp(40px,12vw,72px);font-weight:900;line-height:1;letter-spacing:-.03em;margin:0 0 14px">${escapeHtml(t.name)}</h2>` +
-                sub(`${verb} <b>${t.count === 1 ? 'once' : plural(t.count, 'time')}</b> this year.`) +
-                (t.allTime > t.count ? sub(`<b>${t.allTime} times</b> altogether since ${t.firstYear}.`, .45) : '') + `</div>`,
-            after: (stage, ctx, idx) => paintBg(stage, 'w-bgimg', t.gig, 'top', () => !_ctx || _ctx.index !== idx),
+            html: () => bgLayer('w-bgimg', .6) + `<div style="position:relative">` + eyebrow(d.top.allTime > d.top.count ? 'An old favourite' : 'Your top artist') +
+                `<h2 class="w-in" style="--d:.1s;font-size:clamp(40px,12vw,72px);font-weight:900;line-height:1;letter-spacing:-.03em;margin:0 0 14px">${escapeHtml(d.top.name)}</h2>` +
+                sub(`Seen <b>${d.top.count === 1 ? 'once' : plural(d.top.count, 'time')}</b> this year.`) +
+                (d.top.allTime > d.top.count ? sub(`<b>${d.top.allTime} times</b> altogether since ${d.top.firstYear}.`, .45) : '') + `</div>`,
+            after: (stage, ctx, idx) => paintBg(stage, 'w-bgimg', d.top.gig, 'top', () => !_ctx || _ctx.index !== idx),
         });
     }
 
     // 6. Venue of the year — map + facts (same OSM/Leaflet setup as the feed's venue modal)
     if (d.venue) {
         const v = d.venue;
-        const line = v.shows > 1 ? `${plural(v.shows, 'show')} here in ${d.year}.`
-                   : v.allTime > 1 ? `${plural(v.allTime, 'visit')} since ${v.firstYear}.`
-                   : 'A first visit.';
         slides.push({
             bg: 'linear-gradient(160deg,#0f172a,#1e3a8a)',
-            html: () => eyebrow(`${V.Your} room of the year`) +
+            html: () => eyebrow('Your room of the year') +
                 `<h2 class="w-in" style="--d:.1s;font-size:clamp(28px,8vw,44px);font-weight:900;line-height:1.05;letter-spacing:-.02em;margin:0 0 10px">${escapeHtml(v.name)}</h2>` +
-                sub(line, .25) +
+                sub(v.shows > 1 ? `${plural(v.shows, 'show')} here in ${d.year}.` : `${plural(v.allTime, 'visit')} since ${v.firstYear}.`, .25) +
                 `<div id="w-venue-map" class="w-in" style="--d:.35s;height:190px;border-radius:20px;overflow:hidden;background:rgba(255,255,255,.08);margin:14px 0;position:relative;isolation:isolate;pointer-events:none"></div>` +
                 `<div id="w-venue-facts" class="w-in" style="--d:.45s;display:flex;flex-wrap:wrap;gap:8px"></div>`,
             after: async (stage, ctx, idx) => {
@@ -732,8 +567,16 @@ function buildSlides(d, col) {
                 const factsEl = stage.querySelector('#w-venue-facts');
                 const stale = () => !_ctx || _ctx.index !== idx || !mapEl.isConnected;
 
-                // A shared story carries the row in its snapshot; your own looks it up
-                const row = d.viewer ? v.row : await venueRowFor(v);
+                let row = window.resolveVenue?.(v.gig) || null;
+                const id = row?.id ?? v.gig.venue_id ?? null;
+                if ((!row || row.latitude == null) && id != null) {
+                    try {
+                        const { data } = await supabase.from('venues')
+                            .select('id, official_name, city, country, latitude, longitude, capacity')
+                            .eq('id', Number(id)).maybeSingle();
+                        if (data) row = data;
+                    } catch { /* facts are optional */ }
+                }
                 if (stale()) return;
 
                 const place = [row?.city, row?.country].filter(Boolean).join(', ');
@@ -760,11 +603,10 @@ function buildSlides(d, col) {
     // 7. Busiest month — who you saw, then the chart
     if (d.busiestCount > 0) {
         const max = Math.max(...d.months, 1);
-        const line = d.shows === 1 ? 'The one that counted.' : `${plural(d.busiestCount, 'show')} in one month.`;
         slides.push({
             bg: 'linear-gradient(160deg,#9f1239,#e11d48)',
-            html: () => eyebrow(d.shows === 1 ? `${V.Your} gig of the year` : `${V.Your} busiest month`) + headline(`${MONTHS_FULL[d.busiestIdx]}.`) +
-                sub(line, .2) +
+            html: () => eyebrow('Your busiest month') + headline(`${MONTHS_FULL[d.busiestIdx]}.`) +
+                sub(`${plural(d.busiestCount, 'show')} in one month.`, .2) +
                 (d.monthArtists.some(a => imgList(a.gig).length) ? avatarRow(d.monthArtists.filter(a => imgList(a.gig).length), 'month', 48, 6) : '') +
                 `<div class="w-in" style="--d:.45s;display:flex;align-items:flex-end;gap:6px;height:110px;margin-top:10px">` +
                 d.months.map((c, i) => `<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;height:100%;justify-content:flex-end">` +
@@ -773,7 +615,7 @@ function buildSlides(d, col) {
         });
     }
 
-    // 7b. Buddies — your top buddy, then everyone you went with as a connected web (never in a shared story)
+    // 7b. Buddies — your top buddy, then everyone you went with as a connected web
     if (d.buddies.length) {
         const top = d.buddies[0];
         const seenBands = new Set();
@@ -801,51 +643,44 @@ function buildSlides(d, col) {
 
     // 8. Collection — covers grid + hand-off to the collage maker
     if (col?.items?.length) {
-        const items = col.items, n = col.count ?? items.length;
+        const items = col.items, n = items.length;
         // Show as many covers as fit (photos first); past CAP the last tile becomes "+N"
         const CAP = 20;
         const sorted = [...items].sort((a, b) => Number(!!col.urls[b.photos?.[0]]) - Number(!!col.urls[a.photos?.[0]]));
-        const covers = n <= CAP ? sorted.slice(0, CAP) : sorted.slice(0, CAP - 1);
+        const covers = n <= CAP ? sorted : sorted.slice(0, CAP - 1);
         const overflow = n <= CAP ? 0 : n - covers.length;
         const tiles = covers.length + (overflow ? 1 : 0);
         const cols = tiles <= 6 ? 3 : tiles <= 12 ? 4 : 5;
         const freq = {};
         items.forEach(i => { if (i.band_name) freq[i.band_name] = (freq[i.band_name] || 0) + 1; });
         const [topArtist, topCount] = Object.entries(freq).sort((a, b) => b[1] - a[1])[0] || [null, 0];
-        const canCollage = !d.viewer && typeof window._colOpenCollage === 'function';
         slides.push({
             bg: 'linear-gradient(160deg,#1e3a8a,#0369a1)',
-            html: () => eyebrow('On the shelf') + headline(`${plural(n, 'item')} joined ${H.your} collection.`) +
+            html: () => eyebrow('On the shelf') + headline(`${plural(n, 'item')} joined your collection.`) +
                 `<div class="w-in" style="--d:.2s;display:grid;grid-template-columns:repeat(${cols},1fr);gap:6px;max-width:${cols === 5 ? 330 : 300}px;margin:4px 0 14px">` +
                 covers.map(i => {
                     const u = cleanUrl(col.urls[i.photos?.[0]]);
-                    return `<div style="aspect-ratio:1;border-radius:10px;overflow:hidden;background:${safeColor(i.hero_color)}">` +
+                    return `<div style="aspect-ratio:1;border-radius:10px;overflow:hidden;background:${escapeHtml(i.hero_color || '#1e293b')}">` +
                            (u ? `<img src="${escapeHtml(u)}" alt="" style="width:100%;height:100%;object-fit:cover">` : '') + `</div>`;
                 }).join('') +
                 (overflow ? `<div style="aspect-ratio:1;border-radius:10px;background:rgba(255,255,255,.18);display:flex;align-items:center;justify-content:center;font-weight:900;font-size:18px">+${overflow}</div>` : '') +
                 `</div>` +
                 (topArtist && topCount > 1 ? sub(`Most added: <b>${escapeHtml(topArtist)}</b> (${topCount}).`, .4) : '') +
-                (canCollage ? `<div class="w-in" style="--d:.5s">${pill('Make a collage', 'data-act="collage"')}</div>` : ''),
+                (typeof window._colOpenCollage === 'function'
+                    ? `<div class="w-in" style="--d:.5s">${pill('Make a collage', 'data-act="collage"')}</div>` : ''),
             after: (stage) => {
-                stage.querySelector('[data-act="collage"]')?.addEventListener('click', () => {
-                    // The collage modal (created synchronously by _colOpenCollage) sits under this overlay by default — lift it above.
-                    window._colOpenCollage(items, `${d.year} additions`);
+                stage.querySelector('[data-act="collage"]')?.addEventListener('click', async () => {
+                    // The collage modal sits under this overlay by default — lift it above.
+                    const p = window._colOpenCollage(items, `${d.year} additions`);
                     document.getElementById('col-collage-modal')?.style.setProperty('z-index', '10001', 'important');
+                    await p;
                 });
             },
         });
     }
 
-    // 9. Finale
-    slides.push(d.viewer ? viewerFinale(d, H) : ownerFinale(d, col));
-
-    return slides;
-}
-
-// Your own finale: next show (or a nudge to log one), share-my-year card, and for admins a public link
-function ownerFinale(d, col) {
-    const admin = window.currentUser?.is_admin === true;
-    return {
+    // 9. Finale — next show (shareable, show-specific link) or a nudge to log one
+    slides.push({
         bg: 'linear-gradient(160deg,#4338ca,#7c3aed 60%,#db2777)',
         html: () => {
             const up = d.upcoming;
@@ -856,13 +691,8 @@ function ownerFinale(d, col) {
                 `<div style="position:relative">` + eyebrow('Here’s to the next one') + next +
                 `<div class="w-in" style="--d:.5s;margin-top:14px">` +
                 (up ? pill('View show', 'data-act="view"') + pill('Share show', 'data-act="share"')
-                    : pill('Log a show', 'data-act="add"')) +
-                pill('Share my year', 'data-act="share-year"') +
-                `</div>` +
-                (admin ? `<div class="w-in" style="--d:.65s;margin-top:10px">` +
-                         linkBtn('Share public link', 'data-act="share-link"') +
-                         linkBtn('Stop sharing', 'data-act="unshare-link" hidden') + `</div>` : '') +
-                `</div>`;
+                    : pill('Log a show', 'data-act="add"') + pill('Share my year', 'data-act="share-year"')) +
+                `</div></div>`;
         },
         after: (stage, ctx, idx) => {
             paintBg(stage, 'w-bgimg', d.upcoming, 'next', () => !_ctx || _ctx.index !== idx);
@@ -871,11 +701,7 @@ function ownerFinale(d, col) {
                 if (typeof window.shareGig === 'function') window.shareGig(d.upcoming);
                 else shareSummary(d);
             });
-            stage.querySelector('[data-act="share-year"]')?.addEventListener('click', () => {
-                import('./wrapped-card.js')
-                    .then(m => m.openWrappedCard(d, col))
-                    .catch(() => shareSummary(d));   // offline / module missing: plain-text share
-            });
+            stage.querySelector('[data-act="share-year"]')?.addEventListener('click', () => shareSummary(d));
             stage.querySelector('[data-act="view"]')?.addEventListener('click', () => {
                 const key = d.upcoming?.['Journal Key']?.toString().trim();
                 closeWrapped();
@@ -885,83 +711,10 @@ function ownerFinale(d, col) {
                 closeWrapped();
                 window.openAddGigModal?.();
             });
-            if (admin) wireLinkButtons(stage, d, col);
         },
-    };
-}
-
-// The shared story's finale: the pitch
-function viewerFinale(d, H) {
-    return {
-        bg: 'linear-gradient(160deg,#4338ca,#7c3aed 60%,#db2777)',
-        html: () => eyebrow('GigList Wrapped') +
-            headline('Make your own.') +
-            sub(`That was ${H.your} ${d.year}, tracked on GigList — every show, setlist and ticket stub, turned into this.`, .25) +
-            sub('Yours is waiting.', .4) +
-            `<div class="w-in" style="--d:.55s;margin-top:14px">` +
-            pill('Start your GigList', 'data-act="start"') + pill('Watch again', 'data-act="again"') + `</div>`,
-        after: (stage) => {
-            stage.querySelector('[data-act="start"]')?.addEventListener('click', () => { window.location.href = APP_BASE; });
-            stage.querySelector('[data-act="again"]')?.addEventListener('click', () => {
-                _ctx.index = 0; _ctx.state = {}; renderSlide();
-            });
-        },
-    };
-}
-
-// ─── PUBLIC LINK (admins) ────────────────────────────────────────────────────
-// Two taps on purpose: the first saves the snapshot (network), the second opens
-// the share sheet — iOS Safari refuses navigator.share once a tap's activation
-// has been spent waiting on the network.
-const linkFor = (token) => (SHARE_BASE ? `${SHARE_BASE}/w/${token}` : `${APP_BASE}wrapped.html?t=${token}`);
-
-function wireLinkButtons(stage, d, col) {
-    const shareBtn = stage.querySelector('[data-act="share-link"]');
-    const stopBtn  = stage.querySelector('[data-act="unshare-link"]');
-    if (!shareBtn) return;
-
-    // Is there already a live link for this year? (RLS: own rows only)
-    supabase.from('wrapped_shares').select('token').eq('year', d.year).is('revoked_at', null).maybeSingle()
-        .then(({ data }) => {
-            if (data?.token && stopBtn?.isConnected) { stopBtn.hidden = false; shareBtn.textContent = 'Update & share public link'; }
-        }, () => {});
-
-    let readyUrl = null;
-    shareBtn.addEventListener('click', async () => {
-        if (readyUrl) {
-            await shareShow({ title: `My ${d.year} in gigs`, text: `My ${d.year} in gigs, on GigList`, url: readyUrl },
-                () => window.showToast?.('Link copied to clipboard!', 'success'));
-            return;
-        }
-        shareBtn.disabled = true;
-        shareBtn.textContent = 'Saving…';
-        try {
-            const snap = await toSnapshot(d, col);
-            const { data: token, error } = await supabase.rpc('save_wrapped_share', { p_year: d.year, p_payload: snap });
-            if (error || !token) throw error || new Error('no token');
-            readyUrl = linkFor(token);
-            window.track?.('wrapped_link_saved', { year: d.year });
-            shareBtn.textContent = 'Link ready — tap to share';
-            if (stopBtn) stopBtn.hidden = false;
-        } catch (e) {
-            console.warn('[Wrapped] save share failed:', e?.message || e);
-            window.showToast?.('Couldn’t create the link — try again', 'error');
-            shareBtn.textContent = 'Share public link';
-        } finally {
-            shareBtn.disabled = false;
-        }
     });
 
-    stopBtn?.addEventListener('click', async () => {
-        stopBtn.disabled = true;
-        const { error } = await supabase.rpc('revoke_wrapped_share', { p_year: d.year });
-        stopBtn.disabled = false;
-        if (error) { window.showToast?.('Couldn’t stop sharing — try again', 'error'); return; }
-        readyUrl = null;
-        stopBtn.hidden = true;
-        shareBtn.textContent = 'Share public link';
-        window.showToast?.('Link switched off', 'success');
-    });
+    return slides;
 }
 
 // ─── BEHAVIOUR ───────────────────────────────────────────────────────────────
@@ -979,7 +732,7 @@ function countUp(root) {
     });
 }
 
-// Plain-text year share: fallback when the summary card module can't load (offline)
+// Year-level share (only used when there's no upcoming show to share)
 async function shareSummary(d) {
     const text = `My ${d.year} in gigs: ${plural(d.shows, 'show')}, ${plural(d.artists, 'artist')}, ${plural(d.venues, 'venue')}` +
                  (d.top ? `. Most-seen artist: ${d.top.name}.` : '.') + ' #GigList';
@@ -1040,98 +793,34 @@ function go(dir) {
 
 function onKey(e) {
     if (!_ctx) return;
-    if (document.getElementById('wrapped-card-modal')) return;   // the share card has its own keys
-    const overlay = document.getElementById(OVERLAY_ID);
     if (e.key === 'Escape') closeWrapped();
     else if (e.key === 'ArrowRight') go(1);
     else if (e.key === 'ArrowLeft') go(-1);
-    else if (e.key === 'Tab' && overlay) {
-        // Keep focus inside the story (it's aria-modal)
-        const f = [...overlay.querySelectorAll('button:not([disabled]):not([hidden]), a[href]')];
-        if (!f.length) return;
-        const first = f[0], last = f[f.length - 1];
-        if (!overlay.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
-        else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-    }
 }
 
 export function closeWrapped() {
-    const viewer = !!_ctx?.data?.viewer;
     removeMap();
-    document.getElementById('wrapped-card-modal')?.remove();
     document.getElementById(OVERLAY_ID)?.remove();
     document.removeEventListener('keydown', onKey);
     document.body.style.overflow = '';
     _prevFocus?.focus?.();
+    const bandRows = _ctx?.band ? _ctx.all : null;
     _ctx = null;
-    // A shared story has nothing behind it: send the visitor to GigList
-    if (viewer) { window.location.href = APP_BASE; return; }
     // Re-render the banner so its copy switches to "watch again"
-    if (window.journalData) initWrappedBanner(window.journalData);
+    if (bandRows) initBandWrappedBanner(bandRows);
+    else if (window.journalData) initWrappedBanner(window.journalData);
 }
 
-export async function openWrapped(year, all = window.journalData) {
-    if (_opening) return;
-    year = year || seasonYear() || new Date().getFullYear();
-    // Support/lineup act photos come from the artists table; usually prefetched by the banner, never hold the story up
-    await Promise.race([loadActImages(year, all), new Promise(r => setTimeout(r, 2500))]);
-    const data = computeWrapped(year, all);
-    if (data.shows < MIN_SHOWS) {
-        window.showToast?.(`Wrapped unlocks at ${plural(MIN_SHOWS, 'show')} in a year`, 'info');
-        return;
-    }
-    _opening = true;
-    try {
-        // Usually already resolved (the banner prefetches); never hold the story up for long
-        const col = await Promise.race([loadCollection(year), new Promise(r => setTimeout(() => r(null), 2500))]);
-        markSeen(year);
-        window.track?.('wrapped_open', { year });
-        showStory(data, col);
-    } finally {
-        _opening = false;
-    }
-}
-
-/**
- * wrapped.html entry: play a shared story from its token. Reads only the
- * snapshot (get_wrapped_share), never journals. Unknown / switched-off links
- * get a short message instead.
- */
-export async function openSharedWrapped(token) {
-    const msg = (t) => {
-        const el = document.getElementById('w-msg');
-        if (el) el.innerHTML = `<p style="margin:0 0 16px">${escapeHtml(t)}</p>` +
-            `<a href="${APP_BASE}" style="color:#fff;font-weight:800">Go to GigList</a>`;
-    };
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(token || ''))) {
-        msg('This Wrapped link isn’t valid.');
-        return;
-    }
-    let data = null;
-    try {
-        const { data: raw, error } = await supabase.rpc('get_wrapped_share', { p_token: token.toLowerCase() });
-        if (error) throw error;
-        data = fromSnapshot(raw);
-    } catch (e) {
-        console.warn('[Wrapped] shared load failed:', e?.message || e);
-    }
-    if (!data) { msg('This Wrapped isn’t available any more.'); return; }
-    document.title = `${data.owner}’s ${data.year} in gigs | GigList`;
-    showStory(data, data.collection);
-}
-
-function showStory(data, col) {
-    injectStyles();
+function mountStory(ctx, label) {
     document.getElementById(OVERLAY_ID)?.remove();
     _prevFocus = document.activeElement;
-    _ctx = { year: data.year, data, slides: buildSlides(data, col), index: 0, state: {} };
+    _ctx = ctx;
 
     const overlay = document.createElement('div');
     overlay.id = OVERLAY_ID;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
-    overlay.setAttribute('aria-label', data.viewer ? `${data.owner}’s ${data.year} Wrapped` : `${data.year} Wrapped`);
+    overlay.setAttribute('aria-label', label);
     overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;color:#fff;overflow:hidden;font-family:inherit;user-select:none;-webkit-tap-highlight-color:transparent';
     overlay.innerHTML =
         `<div style="position:absolute;top:max(12px,env(safe-area-inset-top));left:16px;right:16px;display:flex;gap:4px;z-index:2">` +
@@ -1141,7 +830,7 @@ function showStory(data, col) {
 
     // Tap zones: left 30% = back, rest = forward. Buttons handle themselves.
     overlay.addEventListener('click', (e) => {
-        if (e.target.closest('button, a')) return;
+        if (e.target.closest('button')) return;
         go(e.clientX / window.innerWidth < 0.3 ? -1 : 1);
     });
     overlay.querySelector('#w-close').addEventListener('click', closeWrapped);
@@ -1156,7 +845,513 @@ function showStory(data, col) {
     overlay.querySelector('#w-close').focus();
 }
 
-// ─── HOME BANNER ─────────────────────────────────────────────────────────────
+export async function openWrapped(year, all = window.journalData) {
+    if (_opening) return;
+    year = year || seasonYear() || new Date().getFullYear();
+    // Support/lineup act photos come from the artists table; usually prefetched by the banner, never hold the story up
+    await Promise.race([loadActImages(year, all), new Promise(r => setTimeout(r, 2500))]);
+    const data = computeWrapped(year, all);
+    if (data.shows < MIN_SHOWS) {
+        window.showToast?.(`Wrapped unlocks at ${MIN_SHOWS} shows in a year`, 'info');
+        return;
+    }
+    _opening = true;
+    try {
+        // Usually already resolved (the banner prefetches); never hold the story up for long
+        const col = await Promise.race([loadCollection(year), new Promise(r => setTimeout(() => r(null), 2500))]);
+
+        injectStyles();
+        markSeen(year);
+        window.track?.('wrapped_open', { year });
+
+        mountStory({ year, data, slides: buildSlides(data, col), index: 0, state: {} }, `${year} Wrapped`);
+    } finally {
+        _opening = false;
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// BAND MODE WRAPPED
+// A band's year in review for anyone viewing a band page. Built from what band mode
+// already has: shows played (journalData), setlists (performances), GigList fan
+// attendance (get_band_attendance), and releases (discogs_masters). Fans are counts
+// only; named people (buddies) follow the same privacy rules as the Fans tab.
+// ═════════════════════════════════════════════════════════════════════════════
+const BAND_MIN_SHOWS = 1;   // shows the band needs in the year to unlock its Wrapped
+// Same static-map Worker the Explorer share card uses (stats-share.js MAP_WORKER_URL) — keep the two in step
+const MAP_WORKER_URL = 'https://static-map-worker.richard-lipscombe.workers.dev/';
+// Cap the pins sent to the Worker (URL length) while keeping country spread: one venue per country per pass
+function bandMarkers(points, max = 80) {
+    if (!points.length) return '';
+    let chosen = points;
+    if (points.length > max) {
+        const byCountry = new Map();
+        points.forEach(p => { if (!byCountry.has(p.country)) byCountry.set(p.country, []); byCountry.get(p.country).push(p); });
+        const buckets = [...byCountry.values()];
+        chosen = [];
+        for (let round = 0; chosen.length < max; round++) {
+            const before = chosen.length;
+            for (const b of buckets) { if (round < b.length) { chosen.push(b[round]); if (chosen.length >= max) break; } }
+            if (chosen.length === before) break;
+        }
+    }
+    return chosen.map(p => `${p.lat},${p.lng}`).join('|');
+}
+const bandSlug     = (band) => String(band).toLowerCase().replace(/[^a-z0-9]/g, '-');
+const hasSeenBand  = (band, year) => { try { return !!localStorage.getItem(`giglist_wrapped_band_${bandSlug(band)}_${year}`); } catch { return false; } };
+const markSeenBand = (band, year) => { try { localStorage.setItem(`giglist_wrapped_band_${bandSlug(band)}_${year}`, '1'); } catch { /* storage unavailable */ } };
+const pastShows    = (all) => { const end = new Date(); end.setHours(23, 59, 59, 999); return (all || []).filter(g => g.Date && parseDate(g.Date) <= end); };
+
+// Attendance: band.js already loads this (window._bandAttendance); fetch it ourselves if it hasn't landed yet.
+async function bandAttendance(band) {
+    const w = window._bandAttendance;
+    if (w?.byKey?.size) return w;
+    try {
+        const { data, error } = await supabase.rpc('get_band_attendance', { p_band: band });
+        if (error || !data) return null;
+        const att = { byKey: new Map(), people: {}, canTag: !!w?.canTag };
+        data.forEach(r => att.byKey.set(r.journal_key, { count: r.attendee_count || 0, buddyIds: r.buddy_ids || [], mine: !!r.i_was_there }));
+        const ids = [...new Set(data.flatMap(r => r.buddy_ids || []))];
+        if (ids.length) {
+            const { data: profiles } = await supabase.rpc('get_profiles_by_ids', { user_ids: ids });
+            (profiles || []).forEach(p => { att.people[p.id] = p; });
+        }
+        return att;
+    } catch (e) {
+        console.warn('[Wrapped] band attendance failed:', e?.message || e);
+        return null;
+    }
+}
+
+// Band image, releases, setlists and attendance, fetched together and cached per band + year.
+const _bandExtras = new Map();
+function loadBandExtras(band, year, all) {
+    const k = `${band}|${year}`;
+    if (_bandExtras.has(k)) return _bandExtras.get(k);
+    const p = (async () => {
+        const out = { image: '', masters: [], perfs: [], att: null };
+        const keys = pastShows(all).filter(g => yearOf(g) === year).map(g => g['Journal Key']).filter(Boolean);
+        await Promise.all([
+            (async () => {
+                try {
+                    const { data: artist } = await supabase.from('artists').select('id, name, spotify_image_url').eq('name', band).maybeSingle();
+                    out.image = cleanUrl(artist?.spotify_image_url);
+                    if (artist?.id != null) {
+                        const { data: ms } = await supabase.from('discogs_masters')
+                            .select('discogs_master_id, title, year, thumb, cover_url, kind, promo, hidden')
+                            .eq('artist_id', artist.id);
+                        out.masters = (ms || []).filter(m => !m.hidden && !m.promo && Number(m.year) > 0);
+                    }
+                } catch (e) { console.warn('[Wrapped] band artist/releases failed:', e?.message || e); }
+            })(),
+            (async () => {
+                try {
+                    out.perfs = (Array.isArray(window.performanceData) && window.performanceData.length)
+                        ? window.performanceData
+                        : await loadPerformances(keys, window.allVenues || {});
+                } catch (e) { console.warn('[Wrapped] band setlists failed:', e?.message || e); }
+            })(),
+            (async () => { out.att = await bandAttendance(band); })(),
+        ]);
+        return out;
+    })();
+    _bandExtras.set(k, p);
+    p.catch(() => _bandExtras.delete(k));
+    return p;
+}
+
+function computeBandWrapped(year, all, ex = {}) {
+    const done = pastShows(all);
+    const gigs = done.filter(g => yearOf(g) === year);
+    const prev = done.filter(g => yearOf(g) === year - 1);
+    const band = window.currentArtist || gigs[0]?.Band || '';
+    const vkey = (g) => (window.venueKey ? window.venueKey(g) : (g.OfficialVenue || g.Venue || ''));
+
+    // Where and when. resolveVenue gives { lat, lng, city, country, capacity } with 'Unknown …' placeholders
+    const unknown = (v) => !v || /^unknown/i.test(String(v));
+    const venues = new Map(), cities = new Map(), countries = new Set(), months = Array(12).fill(0);
+    const venueOf = new Map();   // journal key -> venue entry
+    gigs.forEach(g => {
+        const m = parseInt(String(g.Date).split('/')[1], 10) - 1;
+        if (m >= 0 && m < 12) months[m]++;
+        const row = window.resolveVenue?.(g) || null;
+        const k = vkey(g) || `show:${g['Journal Key']}`;
+        const lat = Number(row?.lat ?? row?.latitude), lng = Number(row?.lng ?? row?.longitude);
+        const okGeo = Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180 && (lat !== 0 || lng !== 0);
+        const country = [row?.nation, row?.country, g.Country].map(v => String(v || '').trim()).find(v => !unknown(v)) || '';
+        const e = venues.get(k) || {
+            key: k, name: g.OfficialVenue || g.Venue || 'Unknown venue', shows: 0,
+            city: unknown(row?.city) ? '' : row.city, country,
+            lat: okGeo ? lat : null, lng: okGeo ? lng : null,
+            cap: Number(String(row?.capacity ?? '').replace(/,/g, '')) || 0,
+        };
+        e.shows++; venues.set(k, e); venueOf.set(g['Journal Key'], e);
+        if (e.city) cities.set(e.city, (cities.get(e.city) || 0) + 1);
+        if (country) countries.add(country);
+    });
+    const venueList = [...venues.values()];
+    const topCities = [...cities.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 6).map(([name, n]) => ({ name, n }));
+    const biggest = venueList.filter(v => v.cap > 0).sort((a, b) => b.cap - a.cap)[0] || null;
+    const pins = venueList.filter(v => v.lat != null).map(v => ({ lat: v.lat, lng: v.lng, country: v.country || '__unknown__' }));
+    const busiestCount = Math.max(...months, 0);
+    const busiestIdx = months.indexOf(busiestCount);
+    const busiestShows = gigs.filter(g => parseInt(String(g.Date).split('/')[1], 10) - 1 === busiestIdx)
+        .sort((a, b) => parseDate(a.Date) - parseDate(b.Date))
+        .map(g => { const v = venueOf.get(g['Journal Key']) || {}; return { date: g.Date, venue: v.name || g.OfficialVenue || g.Venue || '', city: v.city || '', country: v.country || '', lat: v.lat ?? null, lng: v.lng ?? null, fans: ex.att?.byKey?.get(g['Journal Key'])?.count ?? 0 }; });
+
+    // Setlists (only this band's own sets), one entry per show, oldest first.
+    // TV / radio / studio appearances are pulled out: they're short, one-off sets that would skew the
+    // "most played", opener/closer and "missing" stats, so the slide calls them out separately instead.
+    const MEDIA_VENUE = /\b(today show|apple music|radio)\b/i;   // fallback for rows with no Type set
+    const kindOf = (g) => {
+        const t = String(deriveType(g) || '').toLowerCase();
+        if (/\b(tv|television|radio|session|broadcast|stream|podcast)\b/.test(t)) return 'media';
+        if (/festival/.test(t) || g['Festival?'] === 'Y') return 'festival';
+        if (/headline/.test(t)) return MEDIA_VENUE.test(g.OfficialVenue || g.Venue || '') ? 'media' : 'headline';
+        return 'other';
+    };
+    const keys = new Set(gigs.map(g => g['Journal Key']).filter(Boolean));
+    const gigByKey = new Map(gigs.map(g => [g['Journal Key'], g]));
+    const bandKey = normalizeArtist(band);
+    const songKey = (t) => String(t).toLowerCase().replace(/[^a-z0-9]+/g, '');   // "Aint" vs "Ain't" count as one song
+    const allSets = [], seenShows = new Set();
+    (ex.perfs || []).forEach(p => {
+        const jk = p['Journal Key'];
+        if (!keys.has(jk) || seenShows.has(jk) || normalizeArtist(p.Artist) !== bandKey) return;
+        const raw = String(p.Setlist || '').trim();
+        if (!raw || /^[A-Z]+(_[A-Z]+)+$/.test(raw)) return;           // NOT_FOUND / NO_SONGS_LISTED
+        const list = raw.split('|').map(x => x.trim()).filter(Boolean);
+        if (!list.length) return;
+        seenShows.add(jk);
+        const gig = gigByKey.get(jk);
+        allSets.push({ gig, songs: list, kind: kindOf(gig) });
+    });
+    allSets.sort((a, b) => parseDate(a.gig.Date) - parseDate(b.gig.Date));
+    const sets = allSets.filter(s => s.kind !== 'media');
+    const sortedGigs = [...gigs].sort((a, b) => parseDate(a.Date) - parseDate(b.Date));
+    const timeline = sortedGigs.map(kindOf);
+    const media = sortedGigs.filter(g => kindOf(g) === 'media').map(g => {
+        const st = allSets.find(x => x.gig === g);
+        return { date: g.Date, venue: g.OfficialVenue || g.Venue || 'TV / radio', songs: st ? st.songs : [] };
+    });
+    const tally = new Map(), openers = new Map(), closers = new Map();
+    const bump = (m, name) => { const k = songKey(name); const e = m.get(k) || { name, n: 0 }; e.n++; m.set(k, e); };
+    sets.forEach((st, i) => {
+        const seen = new Set();
+        st.songs.forEach(name => {
+            const k = songKey(name);
+            if (!k || seen.has(k)) return;
+            seen.add(k);
+            const e = tally.get(k) || { name, n: 0, at: [] };
+            e.n++; e.at.push(i); tally.set(k, e);
+        });
+        bump(openers, st.songs[0]); bump(closers, st.songs[st.songs.length - 1]);
+    });
+    const byN = (a, b) => b.n - a.n || a.name.localeCompare(b.name);
+    const ranked = [...tally.values()].sort(byN);
+    const usual = (m) => { const t = [...m.values()].sort(byN)[0]; return t && t.n >= 2 ? { name: t.name, n: t.n } : null; };
+    const lens = sets.map(s => s.songs.length).sort((a, b) => a - b);
+    const median = lens.length ? lens[Math.floor(lens.length / 2)] : 0;
+    const label = (st) => ({ date: st.gig.Date, venue: st.gig.OfficialVenue || st.gig.Venue || '', n: st.songs.length,
+                             short: median >= 8 && st.songs.length < median * 0.6 });   // far shorter than usual = probably incomplete
+    const lenByKind = {};
+    allSets.forEach(st => { const e = lenByKind[st.kind] || (lenByKind[st.kind] = { shows: 0, total: 0 }); e.shows++; e.total += st.songs.length; });
+    Object.values(lenByKind).forEach(e => { e.avg = Math.round(e.total / e.shows); });
+    const longestSet = sets.length ? sets.reduce((m, st) => (st.songs.length > m.songs.length ? st : m), sets[0]) : null;
+    let songs = null;
+    if (sets.length) {
+        const top = ranked[0];
+        songs = {
+            shows: sets.length, distinct: ranked.length, median,
+            top: ranked.slice(0, 5).map(({ name, n }) => ({ name, n })),
+            once: ranked.filter(s => s.n === 1).map(s => ({ name: s.name, ...label(sets[s.at[0]]) })),
+            everyNight: sets.length >= 3 ? ranked.filter(s => s.n === sets.length).map(s => s.name) : [],
+            opener: usual(openers), closer: usual(closers),
+            longest: { n: longestSet.songs.length, date: longestSet.gig.Date, venue: longestSet.gig.OfficialVenue || longestSet.gig.Venue || '' },
+            missed: sets.map((st, i) => ({ st, i })).filter(x => !top.at.includes(x.i)).map(x => label(x.st)),
+        };
+    }
+
+    // GigList fans: counts and the viewer's own presence; names only for buddies the RPC already allows
+    let fans = null;
+    const att = ex.att;
+    if (att?.byKey) {
+        const sum = (rows) => rows.reduce((s, g) => s + (att.byKey.get(g['Journal Key'])?.count || 0), 0);
+        let best = null, mine = 0;
+        const buddyIds = new Set();
+        gigs.forEach(g => {
+            const a = att.byKey.get(g['Journal Key']);
+            if (!a) return;
+            if (a.count > (best?.count || 0)) best = { gig: g, count: a.count };
+            (a.buddyIds || []).forEach(id => buddyIds.add(id));
+            if (a.mine) mine++;
+        });
+        fans = {
+            visits: sum(gigs), prevVisits: sum(prev), best, mine,
+            buddies: [...buddyIds].map(id => att.people?.[id]).filter(Boolean)
+                .map(p => ({ name: p.display_name || p.username || 'Buddy', avatar: cleanUrl(p.avatar_url) })),
+        };
+    }
+
+    // Releases: new this year, plus round-number anniversaries of albums
+    const kind = (m) => String(m.kind || '').toLowerCase();
+    const rank = (m) => kind(m).includes('album') ? 0 : kind(m) === 'ep' ? 1 : 2;
+    const shape = (m) => ({ title: m.title || 'Untitled', year: Number(m.year), cover: cleanUrl(m.cover_url) || cleanUrl(m.thumb), age: year - Number(m.year) });
+    const masters = ex.masters || [];
+    const releases = masters.filter(m => Number(m.year) === year)
+        .sort((a, b) => rank(a) - rank(b) || String(a.title).localeCompare(String(b.title))).map(shape);
+    const milestones = masters.filter(m => { const n = year - Number(m.year); return n > 0 && n % 5 === 0 && rank(m) === 0; })
+        .sort((a, b) => Number(b.year) - Number(a.year)).map(shape).slice(0, 3);
+
+    const end = new Date(); end.setHours(23, 59, 59, 999);
+    const upcoming = (all || []).filter(g => g.Date && parseDate(g.Date) > end).sort((a, b) => parseDate(a.Date) - parseDate(b.Date))[0] || null;
+
+    return {
+        year, band, shows: gigs.length, prevShows: prev.length,
+        venues: venueList.length, venueList, cities: cities.size, topCities, countries: countries.size, countryList: [...countries], pins, biggest,
+        months, busiestIdx, busiestCount, busiestShows,
+        songs, lenByKind, timeline, media, fans, releases, milestones, upcoming,
+        image: ex.image || imgList(gigs[0])[0] || '',
+    };
+}
+
+function buildBandSlides(d) {
+    const slides = [];
+    const s1 = (n) => (n === 1 ? '' : 's');
+    const band = escapeHtml(d.band);
+
+    // 1. Intro — the band's picture sits above the text (never behind it, per Spotify's artwork rules)
+    slides.push({
+        bg: 'linear-gradient(160deg,#4338ca,#7c3aed 60%,#db2777)',
+        html: () => (d.image ? `<img class="w-in" src="${escapeHtml(d.image)}" alt="" width="88" height="88" style="--d:0s;width:88px;height:88px;border-radius:50%;object-fit:cover;border:3px solid #fff;margin:0 0 14px">` : '') +
+            eyebrow(`${d.band} · ${d.year}`) + headline(`${band} played`, .05) + bigNum(d.shows) + sub(`show${s1(d.shows)} in ${d.year}.`),
+    });
+
+    // 2. On the road — the Explorer card as a slide: static map with a pin per venue, counts, flags
+    if (d.venues > 0) {
+        const markers = bandMarkers(d.pins);
+        const mapUrl = markers ? `${MAP_WORKER_URL}?markers=${encodeURIComponent(markers)}&size=640x640` : '';
+        const flags = d.countryList.map(c => countryToFlag(c)).filter(Boolean);
+        const noFlag = d.countryList.filter(c => !countryToFlag(c));   // not in utils.js's country map: show the name rather than silently drop it
+        const stat = (n, label, delay) => `<div class="w-in" style="--d:${delay}s;flex:1;text-align:center"><p data-count="${n}" style="font-size:clamp(36px,11vw,52px);font-weight:900;line-height:1;margin:0;letter-spacing:-.03em">0</p><p style="font-size:10px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;opacity:.75;margin:4px 0 0">${label}</p></div>`;
+        const stats = [stat(d.venues, d.venues === 1 ? 'Venue' : 'Venues', .3), d.cities ? stat(d.cities, d.cities === 1 ? 'City' : 'Cities', .35) : '', d.countries ? stat(d.countries, d.countries === 1 ? 'Country' : 'Countries', .4) : ''].join('');
+        const facts = [d.topCities[0]?.n > 1 ? `Most visited: ${d.topCities[0].name} ×${d.topCities[0].n}` : '',
+            d.biggest ? `Biggest room: ${d.biggest.name} (${formatCapacity(d.biggest.cap)} cap.)` : ''].filter(Boolean).join(' · ');
+        slides.push({
+            bg: 'linear-gradient(160deg,#0f172a,#1e3a8a)',
+            html: () => eyebrow('On the road') +
+                (mapUrl ? `<div class="w-in" style="--d:.15s;width:min(100%,40vh,360px);aspect-ratio:1;margin:8px auto 14px;border-radius:20px;overflow:hidden;background:rgba(255,255,255,.08)"><img data-road-map src="${escapeHtml(mapUrl)}" alt="Map of ${d.venues} venues" style="width:100%;height:100%;object-fit:cover;display:block"></div>` : '') +
+                `<div style="display:flex;gap:8px">${stats}</div>` +
+                (flags.length ? `<p class="w-in" style="--d:.5s;font-size:28px;line-height:1.3;margin:12px 0 0;text-align:center;letter-spacing:.08em">${flags.join(' ')}</p>` : '') +
+                (noFlag.length ? `<div class="w-in" style="--d:.55s;display:flex;flex-wrap:wrap;justify-content:center;gap:6px;margin-top:8px">${noFlag.map(c => chip(c)).join('')}</div>` : '') +
+                (facts ? sub(escapeHtml(facts), .6) : ''),
+            after: (stage) => {   // if the map can't load, drop the empty frame rather than show a blank square
+                stage.querySelector('[data-road-map]')?.addEventListener('error', (e) => e.target.parentElement?.remove());
+            },
+        });
+    }
+
+    // 3. The year in shows — what kinds of shows they were, and how long the sets ran
+    if (d.shows >= 2) {
+        const dm = (date) => { const [dd, mm] = String(date).split('/'); return `${parseInt(dd, 10)} ${MONTHS[parseInt(mm, 10) - 1] || ''}`.trim(); };
+        const KIND = { headline: ['Headline', '#ffffff'], festival: ['Festival', '#fbbf24'], media: ['TV & radio', '#f472b6'], other: ['Other', '#93c5fd'] };
+        const counts = {};
+        d.timeline.forEach(k => { counts[k] = (counts[k] || 0) + 1; });
+        const kinds = Object.keys(KIND).filter(k => counts[k]);
+        const rows = kinds.map(k => {
+            const len = d.lenByKind[k];
+            return `<div style="display:flex;align-items:center;gap:12px;margin:0 0 12px"><i style="flex:none;width:16px;height:16px;border-radius:4px;background:${KIND[k][1]}"></i>` +
+                `<span style="flex:1;font-size:17px;font-weight:800">${KIND[k][0]}</span>` +
+                `<span style="font-size:26px;font-weight:900;line-height:1">${counts[k]}</span>` +
+                `<span style="flex:none;min-width:86px;text-align:right;font-size:13px;font-weight:700;opacity:.85">${len ? `avg ${len.avg} songs` : ''}</span></div>`;
+        }).join('');
+        const mediaHtml = d.media.length
+            ? `<div class="w-in" style="--d:.6s;border:1px solid rgba(255,255,255,.35);border-radius:14px;padding:10px 12px;margin-top:14px"><p style="font-size:10px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;opacity:.8;margin:0 0 4px">📺 TV &amp; radio — kept out of the song stats</p>` +
+              d.media.slice(0, 4).map(m => `<p style="font-size:12px;line-height:1.35;margin:0 0 3px"><b>${escapeHtml(m.venue)}</b> · ${escapeHtml(dm(m.date))}${m.songs.length ? ` · ${escapeHtml(m.songs.slice(0, 4).join(' · ') + (m.songs.length > 4 ? ` · +${m.songs.length - 4} more` : ''))}` : ''}</p>`).join('') + `</div>`
+            : '';
+        slides.push({
+            bg: 'linear-gradient(160deg,#064e3b,#0d9488)',
+            html: () => eyebrow('The year in shows') + headline('Show by show.') +
+                `<div class="w-in" style="--d:.25s;display:flex;gap:2px;margin:6px 0 16px" role="img" aria-label="${escapeHtml(kinds.map(k => `${counts[k]} ${KIND[k][0]}`).join(', '))}">` +
+                d.timeline.map(k => `<span style="flex:1;height:22px;border-radius:2px;background:${KIND[k][1]}"></span>`).join('') + `</div>` +
+                `<div class="w-in" style="--d:.4s">${rows}</div>` + mediaHtml,
+        });
+    }
+
+    // 4+. Song reveals — one simple fact per slide
+    if (d.songs && d.songs.shows >= 2) {
+        const sg = d.songs, top = sg.top[0];
+        const dm = (date) => { const [dd, mm] = String(date).split('/'); return `${parseInt(dd, 10)} ${MONTHS[parseInt(mm, 10) - 1] || ''}`.trim(); };
+        const meter = (n) => `<div class="w-in" style="--d:.45s;height:10px;border-radius:5px;background:rgba(255,255,255,.22);margin:18px 0 8px"><div style="height:100%;width:${Math.round(n / sg.shows * 100)}%;background:#fff;border-radius:5px"></div></div>`;
+        const reveal = (bg, label, name, line, extra = '') =>
+            slides.push({ bg, html: () => eyebrow(label) + headline(escapeHtml(name), .1) + sub(line, .3) + extra });
+        if (top.n >= 2) reveal('linear-gradient(160deg,#064e3b,#0d9488)', 'Most played', top.name, `At ${top.n} of ${sg.shows} shows.`,
+            meter(top.n) + (sg.top.length > 1 ? sub(`Then ${sg.top.slice(1, 3).map(s => `${escapeHtml(s.name)} (${s.n})`).join(' and ')}.`, .6) : ''));
+        if (sg.opener) reveal('linear-gradient(160deg,#115e59,#14b8a6)', 'Usual opener', sg.opener.name, `Opened ${sg.opener.n} of ${sg.shows} shows.`, meter(sg.opener.n));
+        if (sg.closer) reveal('linear-gradient(160deg,#155e75,#0891b2)', 'Usual closer', sg.closer.name, `Closed ${sg.closer.n} of ${sg.shows} shows.`, meter(sg.closer.n));
+        if (sg.longest) slides.push({
+            bg: 'linear-gradient(160deg,#1e3a8a,#0e7490)',
+            html: () => eyebrow('Longest set') + bigNum(sg.longest.n) + sub('songs.', .25) +
+                sub(`${escapeHtml(sg.longest.venue)} · ${escapeHtml(dm(sg.longest.date))}`, .35) +
+                (sg.median ? sub(`A typical set is ${sg.median}.`, .5) : ''),
+        });
+        if (sg.once.length) slides.push({
+            bg: 'linear-gradient(160deg,#4c1d95,#7c3aed)',
+            html: () => eyebrow('One-time appearances') + bigNum(sg.once.length) +
+                sub(`${sg.once.length === 1 ? 'song' : 'songs'} played just once.`, .25) +
+                `<div class="w-in" style="--d:.45s;display:flex;flex-wrap:wrap;gap:8px;margin-top:14px">` +
+                sg.once.slice(0, 10).map(o => chip(`${o.name} · ${dm(o.date)}`)).join('') +
+                (sg.once.length > 10 ? chip(`+${sg.once.length - 10} more`) : '') + `</div>`,
+        });
+    }
+
+    // 4. Busiest month — where those shows were (pin map), the shows themselves, and the year as bars
+    if (d.shows >= 3 && d.busiestCount > 0) {
+        const max = Math.max(...d.months, 1);
+        const mk = bandMarkers(d.busiestShows.filter(x => x.lat != null).map(x => ({ lat: x.lat, lng: x.lng, country: x.country || '__unknown__' })));
+        const mUrl = mk ? `${MAP_WORKER_URL}?markers=${encodeURIComponent(mk)}&size=640x640` : '';
+        const dm = (date) => { const [dd, mm] = String(date).split('/'); return `${parseInt(dd, 10)} ${MONTHS[parseInt(mm, 10) - 1] || ''}`.trim(); };
+        const showRows = d.busiestShows.slice(0, 4).map(x =>
+            `<p style="font-size:13px;font-weight:700;line-height:1.3;margin:0 0 6px">${countryToFlag(x.country) || ''} ${escapeHtml(dm(x.date))} · ${escapeHtml(x.venue)}${x.city ? `, ${escapeHtml(x.city)}` : ''}` +
+            `${x.fans > 0 ? ` <span style="opacity:.75">· ${plural(x.fans, 'fan')}</span>` : ''}</p>`).join('') +
+            (d.busiestShows.length > 4 ? `<p style="font-size:12px;opacity:.75;margin:0">+${d.busiestShows.length - 4} more</p>` : '');
+        slides.push({
+            bg: 'linear-gradient(160deg,#9f1239,#e11d48)',
+            html: () => eyebrow('Busiest month') + headline(`${MONTHS_FULL[d.busiestIdx]}.`) +
+                sub(`${plural(d.busiestCount, 'show')} in one month.`, .2) +
+                `<div class="w-in" style="--d:.3s;display:flex;gap:12px;align-items:flex-start;margin:12px 0">` +
+                (mUrl ? `<div style="flex:0 0 108px;width:108px;height:108px;border-radius:16px;overflow:hidden;background:rgba(255,255,255,.1)"><img data-month-map src="${escapeHtml(mUrl)}" alt="" style="width:100%;height:100%;object-fit:cover;display:block"></div>` : '') +
+                `<div style="flex:1;min-width:0">${showRows}</div></div>` +
+                `<div class="w-in" style="--d:.45s;display:flex;align-items:flex-end;gap:6px;height:90px">` +
+                d.months.map((c, i) => `<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;height:100%;justify-content:flex-end">` +
+                    `<div style="width:100%;height:${Math.round((c / max) * 100)}%;min-height:${c ? 4 : 0}px;background:${i === d.busiestIdx ? '#fff' : 'rgba(255,255,255,.35)'};border-radius:4px"></div>` +
+                    `<span style="font-size:9px;font-weight:800;opacity:.8">${MONTHS[i][0]}</span></div>`).join('') + `</div>`,
+            after: (stage) => {
+                stage.querySelector('[data-month-map]')?.addEventListener('error', (e) => e.target.parentElement?.remove());
+            },
+        });
+    }
+
+    // 5. GigList fans — counts for everyone; the viewer and their buddies by name
+    if (d.fans && (d.fans.visits > 0 || d.fans.mine > 0)) {
+        const f = d.fans;
+        const diff = f.visits - f.prevVisits;
+        const chips = [
+            f.prevVisits > 0 ? chip(diff === 0 ? `Same as ${d.year - 1}` : `${diff > 0 ? 'Up' : 'Down'} ${Math.round(Math.abs(diff) / f.prevVisits * 100)}% on ${d.year - 1}`) : '',
+            f.best ? chip(`Best attended: ${f.best.gig.OfficialVenue || f.best.gig.Venue || 'one show'}, ${f.best.gig.Date} (${plural(f.best.count, 'fan')})`) : '',
+            f.mine ? chip(`You were at ${f.mine} of ${d.shows}`) : '',
+        ].join('');
+        const row = f.buddies.length
+            ? sub('Your buddies were there too.', .5) +
+              `<div class="w-in" style="--d:.6s;display:flex;align-items:center;margin:6px 0 10px">` +
+              f.buddies.slice(0, 8).map((b, i) => `<span title="${escapeHtml(b.name)}" style="margin-left:${i ? -10 : 0}px">${buddyAvatar(b, '44px', '16px')}</span>`).join('') +
+              (f.buddies.length > 8 ? `<span style="margin-left:8px;font-size:13px;font-weight:800">+${f.buddies.length - 8}</span>` : '') + `</div>`
+            : '';
+        slides.push({
+            bg: 'linear-gradient(160deg,#1e3a8a,#4f46e5 60%,#7c3aed)',
+            html: () => eyebrow('GigList fans') + (f.visits > 0
+                    ? bigNum(f.visits) + sub(`show visit${s1(f.visits)} logged by GigList fans in ${d.year}.`, .3)
+                    : headline('You were there.')) +
+                (chips ? `<div class="w-in" style="--d:.4s;display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">${chips}</div>` : '') + row,
+        });
+    }
+
+    // 6. Releases — new this year, or round-number anniversaries
+    if (d.releases.length || d.milestones.length) {
+        const covers = (list) => `<div class="w-in" style="--d:.3s;display:grid;grid-template-columns:repeat(${Math.min(list.length, 3)},1fr);gap:10px;margin:10px 0">` +
+            list.slice(0, 6).map(m => `<div><div style="aspect-ratio:1;border-radius:10px;background:rgba(255,255,255,.15);overflow:hidden">` +
+                (m.cover ? `<img src="${escapeHtml(m.cover)}" alt="" style="width:100%;height:100%;object-fit:cover">` : '') + `</div>` +
+                `<p style="font-size:11px;font-weight:800;margin:5px 0 0;line-height:1.2">${escapeHtml(m.title)}</p></div>`).join('') + `</div>`;
+        const mileChips = d.milestones.map(m => chip(`${m.title} turned ${m.age}`)).join('');
+        slides.push({
+            bg: 'linear-gradient(160deg,#78350f,#b45309 60%,#ea580c)',
+            html: () => d.releases.length
+                ? eyebrow('New music') + headline(`${plural(d.releases.length, 'release')} in ${d.year}.`) + covers(d.releases) +
+                  (mileChips ? `<div class="w-in" style="--d:.5s;display:flex;flex-wrap:wrap;gap:8px">${mileChips}</div>` : '')
+                : eyebrow('Milestones') + headline(`${escapeHtml(d.milestones[0].title)} turned ${d.milestones[0].age}.`) + covers(d.milestones) +
+                  (d.milestones.length > 1 ? `<div class="w-in" style="--d:.5s;display:flex;flex-wrap:wrap;gap:8px">${mileChips}</div>` : ''),
+        });
+    }
+
+    // 7. Finale — the next show if there is one, and the two things a fan can do from here
+    slides.push({
+        bg: 'linear-gradient(160deg,#4338ca,#7c3aed 60%,#db2777)',
+        html: () => {
+            const up = d.upcoming;
+            const canTag = !!window._bandAttendance?.canTag;
+            return eyebrow(`${d.band} · ${d.year}`) +
+                (up ? headline('Next up.') + sub(`${escapeHtml(up.OfficialVenue || up.Venue || '')} · ${escapeHtml(up.Date)}`, .25)
+                    : headline('Were you there?') + sub(canTag ? 'Tag the shows you saw and add them to your journal.' : 'Meet the fans who were.', .25)) +
+                `<div class="w-in" style="--d:.5s;margin-top:14px">` +
+                (up ? pill('View show', 'data-act="view"') : '') +
+                (canTag ? pill('Tag my shows', 'data-act="tag"') : '') + pill('Meet the fans', 'data-act="fans"') + `</div>`;
+        },
+        after: (stage) => {
+            stage.querySelector('[data-act="view"]')?.addEventListener('click', () => {
+                const key = d.upcoming?.['Journal Key']?.toString().trim();
+                closeWrapped();
+                if (key) window.viewGigDetails?.(key);
+            });
+            stage.querySelector('[data-act="tag"]')?.addEventListener('click', () => { closeWrapped(); window.switchBandView?.('gigs'); });
+            stage.querySelector('[data-act="fans"]')?.addEventListener('click', () => { closeWrapped(); window.switchBandView?.('fans'); });
+        },
+    });
+
+    return slides;
+}
+
+export async function openBandWrapped(year, all = window.journalData) {
+    if (_opening) return;
+    year = year || seasonYear() || new Date().getFullYear();
+    const band = window.currentArtist;
+    if (!band) return;
+    _opening = true;
+    try {
+        // Usually prefetched by the banner; never hold the story up for long
+        const ex = (await Promise.race([loadBandExtras(band, year, all), new Promise(r => setTimeout(() => r({}), 3500))])) || {};
+        const data = computeBandWrapped(year, all, ex);
+        if (data.shows < BAND_MIN_SHOWS) {
+            window.showToast?.(`No ${year} shows archived for ${band} yet`, 'info');
+            return;
+        }
+        injectStyles();
+        markSeenBand(band, year);
+        window.track?.('wrapped_band_open', { year, band });
+        mountStory({ year, data, slides: buildBandSlides(data), index: 0, state: {}, band: true, all }, `${band} ${year} Wrapped`);
+    } finally {
+        _opening = false;
+    }
+}
+
+// Called by band.js when band mode boots and whenever its rows refresh (band mode has no home page,
+// so the personal banner's entry point never runs there). The banner sits at the top of the Gigs tab
+// only — not in the hero above every tab. Move it by changing BAND_BANNER_HOST ('view-stats' for Stats).
+const BAND_BANNER_ID   = 'wrapped-band-banner';
+const BAND_BANNER_HOST = 'view-data';
+export function initBandWrappedBanner(all = window.journalData) {
+    document.getElementById(BAND_BANNER_ID)?.remove();
+    const band = window.currentArtist;
+    const year = seasonYear();
+    const host = document.getElementById(BAND_BANNER_HOST);
+    if (!band || !year || !host || !Array.isArray(all)) return;
+    if (pastShows(all).filter(g => yearOf(g) === year).length < BAND_MIN_SHOWS) return;
+
+    loadBandExtras(band, year, all);   // prefetch so the story opens instantly
+
+    const seen = hasSeenBand(band, year);
+    const banner = document.createElement('button');
+    banner.id = BAND_BANNER_ID;
+    banner.type = 'button';
+    banner.setAttribute('aria-label', seen ? `Watch ${band}'s ${year} Wrapped again` : `Open ${band}'s ${year} Wrapped`);
+    banner.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;text-align:left;border:0;cursor:pointer;margin:0 0 12px;padding:16px 20px;border-radius:24px;color:#fff;background:linear-gradient(135deg,#4338ca,#7c3aed 55%,#db2777);box-shadow:0 8px 24px rgba(124,58,237,.35)';
+    banner.innerHTML =
+        `<span style="min-width:0"><span style="display:block;font-size:10px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;opacity:.8">${seen ? 'Watch again' : 'New'}</span>` +
+        `<span style="display:block;font-size:20px;font-weight:900;font-style:italic;letter-spacing:-.02em;line-height:1.15;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(band)} in ${year}</span></span>` +
+        `<span aria-hidden="true" style="font-size:24px">✨</span>`;
+    banner.addEventListener('click', () => openBandWrapped(year, all));
+    host.insertBefore(banner, host.firstChild);
+}
+
 export function initWrappedBanner(all) {
     document.getElementById(BANNER_ID)?.remove();
     const year = seasonYear();
@@ -1183,7 +1378,7 @@ export function initWrappedBanner(all) {
     anchor.parentElement.insertBefore(banner, anchor);
 }
 
-if (typeof window !== 'undefined') window.openWrapped = (y) => openWrapped(y);
+if (typeof window !== 'undefined') { window.openWrapped = (y) => openWrapped(y); window.openBandWrapped = (y) => openBandWrapped(y); }
 
 // Exported for testing only
-export { computeWrapped as _computeWrapped, buildSlides as _buildSlides, paintBg as _paintBg, toSnapshot as _toSnapshot, fromSnapshot as _fromSnapshot };
+export { computeWrapped as _computeWrapped, buildSlides as _buildSlides, paintBg as _paintBg, computeBandWrapped as _computeBandWrapped, buildBandSlides as _buildBandSlides };

@@ -311,6 +311,20 @@ const COUNTRY_NAME_TO_ISO2 = {
     'denmark': 'DK', 'portugal': 'PT', 'switzerland': 'CH', 'austria': 'AT',
     'poland': 'PL', 'czech republic': 'CZ', 'czechia': 'CZ',
     'india': 'IN',
+    'mexico': 'MX', 'méxico': 'MX',
+    'brazil': 'BR',
+    'argentina': 'AR',
+    'chile': 'CL',
+    'peru': 'PE',
+    'colombia': 'CO',
+    'finland': 'FI',
+    'greece': 'GR',
+    'south africa': 'ZA',
+    'hungary': 'HU',
+    'romania': 'RO',
+    'singapore': 'SG',
+    'south korea': 'KR',
+    'china': 'CN',
 };
 
 export const countryToFlag = (country) => {

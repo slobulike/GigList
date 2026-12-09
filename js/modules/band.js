@@ -82,6 +82,9 @@ export async function initBandMode(currentUser, journalData, performanceData) {
     // Show default tab (first paint happens before setlists load)
     switchBandView('gigs');
 
+    // Year-in-review banner (Dec–Jan) at the top of the Gigs tab
+    _mountWrappedBanner();
+
     // Boot is over: vault.html's pre-paint band styling and skeleton hand over to the real views.
     document.documentElement.classList.remove('band-boot');
 
@@ -95,6 +98,13 @@ export async function initBandMode(currentUser, journalData, performanceData) {
     }, 0);
 }
 
+// The band's Wrapped banner lives in wrapped.js; load it on demand so band mode doesn't depend on app.js wiring.
+function _mountWrappedBanner() {
+    import('./wrapped.js')
+        .then(m => m.initBandWrappedBanner?.(_journalData))
+        .catch(err => console.warn('band.js: Wrapped banner failed', err));
+}
+
 // app.js swaps in fresh rows after a cache-first paint (giglist:band-data-refreshed);
 // keep this module's copy, and everything derived from it, in step.
 function _bindDataRefresh() {
@@ -105,6 +115,7 @@ function _bindDataRefresh() {
         window._bandFreshRows = null;
         _journalData = e.detail;
         _performancesLoaded = false;          // the set of shows may have changed
+        _mountWrappedBanner();
         _renderBandStory();
         const hero = document.getElementById('band-hero');
         if (hero && window.currentArtist) _paintHero(hero, window.currentArtist, _lastHero.imageUrl, _lastHero.spotify);
