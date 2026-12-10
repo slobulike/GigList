@@ -1,10 +1,9 @@
 /**
  * GigList Core Engine
- * v10.6.5 — 2026-12-09
+ * v10.6.6 — 2026-12-10
  * ------------------------------------------------------------------
- * ✅ GigList Wrapped - Added band mode wrapped
- * ✅ Added additional country codes for flags in utils
- * ✅ Added more key words for TV appearances
+ * ✅ Fixed sharing for personal wrapped mode
+ * ✅ Added sharing for wrapped band mode
  * ------------------------------------------------------------------
  */
 
@@ -48,7 +47,7 @@ import { syncPushSubscription, initPushUI } from './modules/push.js';
 // Expose on window so profile.js can call it without a direct import
 window.checkNudgeTrigger = checkNudgeTrigger;
 
-const APP_VERSION = "10.6.5";
+const APP_VERSION = "10.6.6";
 
 // Columns of profiles that the app is allowed to read (see the column grants
 // in Supabase). home_lat / home_lng / home_label are deliberately excluded:

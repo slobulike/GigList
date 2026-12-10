@@ -468,9 +468,19 @@ const formatCapacity = (raw) => {
     return (Number.isFinite(n) && n > 0) ? n.toLocaleString('en-GB') : s;
 };
 
+// Whose year a shared link is. Stored as `owner` in the payload (a string; older payloads may hold an object).
+const ownerName = (d) => { const o = d?.owner; return String((typeof o === 'string' ? o : (o?.name || o?.display_name || o?.username)) || '').trim(); };
+
 // ─── SLIDES ──────────────────────────────────────────────────────────────────
 function buildSlides(d, col) {
     const slides = [];
+    // Voice: "you" in the app; the owner's name (or "they") in a shared link
+    const sh = !!d.shared, nm = ownerName(d), nmH = escapeHtml(nm);
+    const possRaw = sh ? (nm ? `${nm}’s` : 'Their') : 'Your';            // eyebrow() escapes for itself
+    const possLH  = sh ? (nm ? `${nmH}’s` : 'their') : 'your';
+    const subjL   = sh ? (nm ? nmH : 'they') : 'you';
+    const subjS   = sh ? (nm ? nmH : 'They') : 'You';
+    const objL    = sh ? (nm ? nmH : 'them') : 'you';
 
     // 1. Intro — a faint mosaic of the year's artists behind the number
     const mosaic = d.artistList.slice(0, 12).map(a => pickImg(a.gig, 'mosaic')).filter(Boolean);
@@ -481,7 +491,7 @@ function buildSlides(d, col) {
               mosaic.map(u => `<img src="${escapeHtml(u)}" alt="" style="width:100%;height:100%;object-fit:cover">`).join('') + `</div>` +
               `<div style="position:absolute;inset:0;background:linear-gradient(to top,rgba(30,10,80,.75),rgba(30,10,80,.1) 70%)"></div>`
             : '') +
-            `<div style="position:relative">` + eyebrow(`${d.year} in gigs`) + headline('You went to', .05) + bigNum(d.shows) +
+            `<div style="position:relative">` + eyebrow(sh ? `${possRaw} ${d.year} in gigs` : `${d.year} in gigs`) + headline(`${subjS} went to`, .05) + bigNum(d.shows) +
             sub(`show${d.shows === 1 ? '' : 's'} this year.`) + `</div>`,
     });
 
@@ -491,9 +501,9 @@ function buildSlides(d, col) {
             bg: 'linear-gradient(160deg,#92400e,#d97706 70%,#f59e0b)',
             gate: (ctx) => ctx.state.guess !== undefined,
             html: () => eyebrow('Throwback') +
-                headline(`In ${d.year - 1} you saw <u style="text-decoration-thickness:3px">${d.prevArtists}</u> different artist${d.prevArtists === 1 ? '' : 's'}.`) +
+                headline(`In ${d.year - 1} ${subjL} saw <u style="text-decoration-thickness:3px">${d.prevArtists}</u> different artist${d.prevArtists === 1 ? '' : 's'}.`) +
                 `<div id="w-guess-box">` +
-                sub('This year… did you see more, fewer or the same?', .3) +
+                sub(sh ? `This year… do you think ${subjL} saw more, fewer or the same?` : 'This year… did you see more, fewer or the same?', .3) +
                 `<div class="w-in" style="--d:.45s">${pill('More', 'data-guess="more"')}${pill('Same', 'data-guess="same"')}${pill('Fewer', 'data-guess="fewer"')}</div></div>`,
             after: (stage, ctx) => {
                 const box = stage.querySelector('#w-guess-box');
@@ -518,25 +528,25 @@ function buildSlides(d, col) {
     }
 
     // 3. The spread — artist count with a row of faces
-    const showFresh = d.firstTimerList.length >= MIN_FIRST_TIMERS_SLIDE;
+    const showFresh = (d.firstTimerCount ?? d.firstTimerList.length) >= MIN_FIRST_TIMERS_SLIDE;
     slides.push({
         bg: 'linear-gradient(160deg,#065f46,#0d9488)',
         html: () => eyebrow('The spread') + headline(`${plural(d.artists, 'different artist')}.`) +
             avatarCloud(d.actList.filter(a => imgList(a.gig).length), 'spread', 40, 24) +
             sub(`across <b>${plural(d.venues, 'venue')}</b>.`, .4) +
-            (!showFresh && d.firstTimerList.length ? sub(`<b>${d.firstTimerList.length}</b> first-timer${d.firstTimerList.length === 1 ? '' : 's'} for you.`, .5) : ''),
+            (!showFresh && (d.firstTimerCount ?? d.firstTimerList.length) ? sub(`<b>${(d.firstTimerCount ?? d.firstTimerList.length)}</b> first-timer${(d.firstTimerCount ?? d.firstTimerList.length) === 1 ? '' : 's'} for ${objL}.`, .5) : ''),
     });
 
     // 4. Fresh faces — artists seen for the first time this year
     if (showFresh) {
         slides.push({
             bg: 'linear-gradient(160deg,#6d28d9,#a21caf)',
-            html: () => eyebrow('Fresh faces') + headline(`${d.firstTimerList.length} artists new to you.`) +
+            html: () => eyebrow('Fresh faces') + headline(`${(d.firstTimerCount ?? d.firstTimerList.length)} artists new to ${objL}.`) +
                 `<div class="w-in" style="--d:.25s;display:grid;grid-template-columns:repeat(4,1fr);gap:12px 8px;margin-top:4px">` +
                 d.firstTimerList.slice(0, 12).map(a =>
                     `<div style="display:flex;flex-direction:column;align-items:center;gap:6px;min-width:0">${avatar(a.gig, 'fresh', 64)}` +
                     `<span style="font-size:10px;font-weight:700;opacity:.9;text-align:center;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(a.name)}</span></div>`).join('') + `</div>` +
-                (d.firstTimerList.length > 12 ? sub(`+${d.firstTimerList.length - 12} more`, .5) : ''),
+                ((d.firstTimerCount ?? d.firstTimerList.length) > 12 ? sub(`+${(d.firstTimerCount ?? d.firstTimerList.length) - 12} more`, .5) : ''),
         });
     }
 
@@ -544,7 +554,7 @@ function buildSlides(d, col) {
     if (d.top) {
         slides.push({
             bg: 'linear-gradient(160deg,#111827,#0b1220)',
-            html: () => bgLayer('w-bgimg', .6) + `<div style="position:relative">` + eyebrow(d.top.allTime > d.top.count ? 'An old favourite' : 'Your top artist') +
+            html: () => bgLayer('w-bgimg', .6) + `<div style="position:relative">` + eyebrow(d.top.allTime > d.top.count ? 'An old favourite' : `${possRaw} top artist`) +
                 `<h2 class="w-in" style="--d:.1s;font-size:clamp(40px,12vw,72px);font-weight:900;line-height:1;letter-spacing:-.03em;margin:0 0 14px">${escapeHtml(d.top.name)}</h2>` +
                 sub(`Seen <b>${d.top.count === 1 ? 'once' : plural(d.top.count, 'time')}</b> this year.`) +
                 (d.top.allTime > d.top.count ? sub(`<b>${d.top.allTime} times</b> altogether since ${d.top.firstYear}.`, .45) : '') + `</div>`,
@@ -557,7 +567,7 @@ function buildSlides(d, col) {
         const v = d.venue;
         slides.push({
             bg: 'linear-gradient(160deg,#0f172a,#1e3a8a)',
-            html: () => eyebrow('Your room of the year') +
+            html: () => eyebrow(`${possRaw} room of the year`) +
                 `<h2 class="w-in" style="--d:.1s;font-size:clamp(28px,8vw,44px);font-weight:900;line-height:1.05;letter-spacing:-.02em;margin:0 0 10px">${escapeHtml(v.name)}</h2>` +
                 sub(v.shows > 1 ? `${plural(v.shows, 'show')} here in ${d.year}.` : `${plural(v.allTime, 'visit')} since ${v.firstYear}.`, .25) +
                 `<div id="w-venue-map" class="w-in" style="--d:.35s;height:190px;border-radius:20px;overflow:hidden;background:rgba(255,255,255,.08);margin:14px 0;position:relative;isolation:isolate;pointer-events:none"></div>` +
@@ -567,7 +577,7 @@ function buildSlides(d, col) {
                 const factsEl = stage.querySelector('#w-venue-facts');
                 const stale = () => !_ctx || _ctx.index !== idx || !mapEl.isConnected;
 
-                let row = window.resolveVenue?.(v.gig) || null;
+                let row = v.info || window.resolveVenue?.(v.gig) || null;
                 const id = row?.id ?? v.gig.venue_id ?? null;
                 if ((!row || row.latitude == null) && id != null) {
                     try {
@@ -605,7 +615,7 @@ function buildSlides(d, col) {
         const max = Math.max(...d.months, 1);
         slides.push({
             bg: 'linear-gradient(160deg,#9f1239,#e11d48)',
-            html: () => eyebrow('Your busiest month') + headline(`${MONTHS_FULL[d.busiestIdx]}.`) +
+            html: () => eyebrow(`${possRaw} busiest month`) + headline(`${MONTHS_FULL[d.busiestIdx]}.`) +
                 sub(`${plural(d.busiestCount, 'show')} in one month.`, .2) +
                 (d.monthArtists.some(a => imgList(a.gig).length) ? avatarRow(d.monthArtists.filter(a => imgList(a.gig).length), 'month', 48, 6) : '') +
                 `<div class="w-in" style="--d:.45s;display:flex;align-items:flex-end;gap:6px;height:110px;margin-top:10px">` +
@@ -656,7 +666,7 @@ function buildSlides(d, col) {
         const [topArtist, topCount] = Object.entries(freq).sort((a, b) => b[1] - a[1])[0] || [null, 0];
         slides.push({
             bg: 'linear-gradient(160deg,#1e3a8a,#0369a1)',
-            html: () => eyebrow('On the shelf') + headline(`${plural(n, 'item')} joined your collection.`) +
+            html: () => eyebrow('On the shelf') + headline(`${plural(n, 'item')} joined ${possLH} collection.`) +
                 `<div class="w-in" style="--d:.2s;display:grid;grid-template-columns:repeat(${cols},1fr);gap:6px;max-width:${cols === 5 ? 330 : 300}px;margin:4px 0 14px">` +
                 covers.map(i => {
                     const u = cleanUrl(col.urls[i.photos?.[0]]);
@@ -683,6 +693,8 @@ function buildSlides(d, col) {
     slides.push({
         bg: 'linear-gradient(160deg,#4338ca,#7c3aed 60%,#db2777)',
         html: () => {
+            if (d.shared) return eyebrow('Made with GigList') + headline('Track your own year in gigs.') +
+                `<div class="w-in" style="--d:.4s;margin-top:14px">${pill('Open GigList', 'data-act="open"')}</div>`;
             const up = d.upcoming;
             const next = up
                 ? headline('Next up.') + sub(`<b>${escapeHtml(up.Band || '')}</b><br>${escapeHtml(up.OfficialVenue || '')} · ${escapeHtml(up.Date)}`, .25)
@@ -691,17 +703,39 @@ function buildSlides(d, col) {
                 `<div style="position:relative">` + eyebrow('Here’s to the next one') + next +
                 `<div class="w-in" style="--d:.5s;margin-top:14px">` +
                 (up ? pill('View show', 'data-act="view"') + pill('Share show', 'data-act="share"')
-                    : pill('Log a show', 'data-act="add"') + pill('Share my year', 'data-act="share-year"')) +
+                    : pill('Log a show', 'data-act="add"')) +
+                pill('Share my year', 'data-act="share-year"') +
+                pillGhost('Publish to Wrapped page', 'data-act="publish" hidden') +
                 `</div></div>`;
         },
         after: (stage, ctx, idx) => {
+            stage.querySelector('[data-act="open"]')?.addEventListener('click', () => { location.href = new URL('./', document.baseURI).href; });
+            if (d.shared) return;
+            revealAdminButton(stage);
             paintBg(stage, 'w-bgimg', d.upcoming, 'next', () => !_ctx || _ctx.index !== idx);
             // Show-specific link via the share Worker (same path as the gig modal's Share button)
             stage.querySelector('[data-act="share"]')?.addEventListener('click', () => {
                 if (typeof window.shareGig === 'function') window.shareGig(d.upcoming);
                 else shareSummary(d);
             });
-            stage.querySelector('[data-act="share-year"]')?.addEventListener('click', () => shareSummary(d));
+            // The fixed share artefact: wrapped-card.js owns the canvas, preview modal, Share and Save buttons
+            stage.querySelector('[data-act="share-year"]')?.addEventListener('click', async () => {
+                try {
+                    const { openWrappedCard } = await import('./wrapped-card.js');
+                    await openWrappedCard(d, col);
+                } catch (e) {
+                    console.warn('[Wrapped] card module failed:', e?.message || e);
+                    shareSummary(d);   // text-only fallback
+                }
+            });
+            // Admin: publish a viewer link (wrapped.html?t=<guid>). Placeholder until the create-share call is wired in.
+            const pub = stage.querySelector('[data-act="publish"]');
+            let shareUrl = null;
+            pub?.addEventListener('click', async () => {
+                if (shareUrl) { await copyShareLink(shareUrl); return; }
+                shareUrl = await publishToWrappedPage(
+                    async () => ({ year: d.year, payload: await personalPayload(d, col) }), pub, () => { shareUrl = null; });
+            });
             stage.querySelector('[data-act="view"]')?.addEventListener('click', () => {
                 const key = d.upcoming?.['Journal Key']?.toString().trim();
                 closeWrapped();
@@ -744,6 +778,289 @@ async function shareSummary(d) {
     } catch (e) {
         if (e?.name !== 'AbortError') window.showToast?.('Couldn’t share — try again', 'error');
     }
+}
+
+
+// ─── SHARE CARD ──────────────────────────────────────────────────────────────
+// Band-mode recap card only (personal mode uses wrapped-card.js): a 1080×1920 PNG drawn on a canvas, shared as a
+// file where the browser allows it (mobile share sheet) and downloaded otherwise.
+const CARD_W = 1080, CARD_H = 1920;
+const CARD_FONT = 'system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif';
+const _cardCache = new Map();   // key -> Promise<Blob|null>, so the PNG is ready before the tap (share sheets need a fresh gesture)
+
+const loadCardImg = (url) => new Promise((res) => {
+    if (!url) return res(null);
+    const im = new Image();
+    im.crossOrigin = 'anonymous';
+    im.onload = () => res(im);
+    im.onerror = () => res(null);
+    im.src = url;
+});
+
+function drawFit(ctx, text, x, y, maxW, size, { weight = 900, min = 36, align = 'center' } = {}) {
+    let s = size, t = String(text);
+    ctx.font = `${weight} ${s}px ${CARD_FONT}`;
+    while (ctx.measureText(t).width > maxW && s > min) { s -= 2; ctx.font = `${weight} ${s}px ${CARD_FONT}`; }
+    while (ctx.measureText(t).width > maxW && t.length > 1) t = t.slice(0, -1);
+    if (t !== String(text)) t = t.replace(/\s+$/, '') + '…';
+    ctx.textAlign = align;
+    ctx.fillText(t, x, y);
+}
+
+async function renderRecapCard(spec, withImages = true) {
+    const canvas = document.createElement('canvas');
+    canvas.width = CARD_W; canvas.height = CARD_H;
+    const ctx = canvas.getContext('2d');
+    const cx = CARD_W / 2;
+
+    const g = ctx.createLinearGradient(0, 0, CARD_W * 0.45, CARD_H);
+    g.addColorStop(0, '#4338ca'); g.addColorStop(0.6, '#7c3aed'); g.addColorStop(1, '#db2777');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, CARD_W, CARD_H);
+
+    const heroImg = withImages ? await loadCardImg(spec.hero?.img) : null;
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = '#fff';
+
+    // Eyebrow + title
+    ctx.globalAlpha = 0.75;
+    if ('letterSpacing' in ctx) ctx.letterSpacing = '6px';
+    drawFit(ctx, String(spec.eyebrow).toUpperCase(), cx, 170, CARD_W - 160, 34, { weight: 800, min: 24 });
+    if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
+    ctx.globalAlpha = 1;
+    drawFit(ctx, spec.title, cx, 300, CARD_W - 140, 104, { min: 56 });
+
+    // Stat row
+    const stats = spec.stats.slice(0, 3), colW = (CARD_W - 120) / stats.length;
+    stats.forEach((st, i) => {
+        const x = 60 + colW * i + colW / 2;
+        ctx.fillStyle = '#fff';
+        drawFit(ctx, String(st.n), x, 570, colW - 20, 190, { min: 90 });
+        ctx.globalAlpha = 0.8;
+        drawFit(ctx, st.label, x, 630, colW - 20, 38, { weight: 700, min: 24 });
+        ctx.globalAlpha = 1;
+    });
+
+    // Hero (artist / band)
+    if (spec.hero) {
+        const r = 190, hy = 1010;
+        ctx.globalAlpha = 0.75;
+        if ('letterSpacing' in ctx) ctx.letterSpacing = '5px';
+        drawFit(ctx, String(spec.hero.label).toUpperCase(), cx, hy - r - 60, CARD_W - 160, 30, { weight: 800, min: 22 });
+        if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
+        ctx.globalAlpha = 1;
+        ctx.save();
+        ctx.beginPath(); ctx.arc(cx, hy, r, 0, Math.PI * 2); ctx.closePath(); ctx.clip();
+        if (heroImg) {
+            const k = Math.max(2 * r / heroImg.width, 2 * r / heroImg.height);
+            const w = heroImg.width * k, h = heroImg.height * k;
+            ctx.drawImage(heroImg, cx - w / 2, hy - h / 2, w, h);
+        } else { ctx.fillStyle = 'rgba(255,255,255,.16)'; ctx.fillRect(cx - r, hy - r, 2 * r, 2 * r); }
+        ctx.restore();
+        ctx.lineWidth = 8; ctx.strokeStyle = '#fff';
+        ctx.beginPath(); ctx.arc(cx, hy, r, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = '#fff';
+        drawFit(ctx, spec.hero.name, cx, hy + r + 100, CARD_W - 140, 76, { min: 40 });
+        if (spec.hero.sub) {
+            ctx.globalAlpha = 0.85;
+            drawFit(ctx, spec.hero.sub, cx, hy + r + 160, CARD_W - 160, 40, { weight: 700, min: 26 });
+            ctx.globalAlpha = 1;
+        }
+    }
+
+    // Detail lines
+    ctx.fillStyle = '#fff';
+    (spec.lines || []).slice(0, 3).forEach((ln, i) => {
+        const y = 1500 + i * 90;
+        ctx.globalAlpha = 0.14; ctx.fillRect(110, y - 58, CARD_W - 220, 76); ctx.globalAlpha = 1;
+        drawFit(ctx, ln, cx, y, CARD_W - 280, 38, { weight: 700, min: 24 });
+    });
+
+    // Footer
+    ctx.globalAlpha = 0.85;
+    drawFit(ctx, 'GigList', cx, 1820, CARD_W - 160, 52, { min: 40 });
+    ctx.globalAlpha = 1;
+
+    return new Promise((res, rej) => {
+        try { canvas.toBlob(b => (b ? res(b) : rej(new Error('toBlob returned null'))), 'image/png'); }
+        catch (e) { rej(e); }   // SecurityError if an image without CORS headers tainted the canvas
+    });
+}
+
+// Render ahead of the tap. If an image taints the canvas, redraw without images rather than fail.
+function prepareCard(key, spec) {
+    if (_cardCache.has(key)) return _cardCache.get(key);
+    const p = renderRecapCard(spec, true).catch(() => renderRecapCard(spec, false)).catch((e) => {
+        console.warn('[Wrapped] card render failed:', e?.message || e);
+        return null;
+    });
+    _cardCache.set(key, p);
+    return p;
+}
+
+async function shareCard(cardPromise, { title, text, filename }) {
+    const blob = await cardPromise;
+    if (!blob) { window.showToast?.('Couldn’t make the card — try again', 'error'); return; }
+    const file = new File([blob], filename, { type: 'image/png' });
+    try {
+        if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file], title, text }); return; }
+    } catch (e) {
+        if (e?.name === 'AbortError') return;
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    window.showToast?.('Card saved to your device', 'success');
+}
+
+// ─── PUBLISH (admin) + SHARED VIEWER ─────────────────────────────────────────
+// Admin taps "Publish to Wrapped page" → save_wrapped_share(year, payload) upserts this year's snapshot and returns the
+// guid → the link is wrapped.html?t=<guid>, which calls openSharedWrapped() → get_wrapped_share (no journal reads).
+// One live link per user per year (re-publishing updates it); revoke_wrapped_share(year) takes it down.
+// The server enforces profiles.is_admin; the client check only decides whether the button is shown.
+let _adminP = null;
+const checkAdmin = () => (_adminP ||= (async () => {
+    try {
+        const uid = window.currentUser?.id || (await supabase.auth.getSession()).data.session?.user?.id;
+        if (!uid) return false;
+        const { data } = await supabase.from('profiles').select('is_admin').eq('id', uid).maybeSingle();
+        return !!data?.is_admin;
+    } catch { return false; }
+})());
+const revealAdminButton = (stage) => {
+    const btn = stage.querySelector('[data-act="publish"]');
+    if (btn) checkAdmin().then(ok => { if (ok && btn.isConnected) btn.hidden = false; });
+};
+
+// Only what the slides read. Gig rows are cut down to display fields; per-buddy gig lists are dropped.
+// save_wrapped_share rejects payloads over 256 KB, so lists are capped and the true counts travel separately
+// (artists / spreadTotal, firstTimerCount); the cap tightens until the payload fits.
+const SNAP_GIG_KEYS = ['Journal Key', 'Band', 'Date', 'OfficialVenue', 'Venue', 'venue_id', 'Country', 'ArtistImages', 'SpotifyImageUrl', 'LineupImages'];
+const SNAP_MAX_BYTES = 250000;
+function snapshotOf(obj) {
+    return JSON.parse(JSON.stringify(obj, (k, v) => {
+        if (k === 'gigs') return undefined;
+        if (k === 'ArtistImages' && Array.isArray(v)) return v.slice(0, 3);
+        if (k === 'LineupImages' && Array.isArray(v)) return v.slice(0, 9);
+        if (v && typeof v === 'object' && !Array.isArray(v) && ('Journal Key' in v || 'OfficialVenue' in v)) {
+            const o = {};
+            SNAP_GIG_KEYS.forEach(key => { if (v[key] != null) o[key] = v[key]; });
+            return o;
+        }
+        return v;
+    }));
+}
+
+// Collection photos are private storage paths; re-sign them for 30 days so the shared story can show them.
+async function signCollectionForShare(col) {
+    if (!col?.items?.length) return null;
+    const items = col.items.slice(0, 60);
+    const paths = [...new Set(items.map(i => i.photos?.[0]).filter(Boolean))];
+    const urls = {};
+    try {
+        for (let i = 0; i < paths.length; i += 100) {
+            const { data } = await supabase.storage.from('collection-photos').createSignedUrls(paths.slice(i, i + 100), 60 * 60 * 24 * 30);
+            (data || []).forEach(x => { if (x.signedUrl) urls[x.path] = x.signedUrl; });
+        }
+    } catch (e) { console.warn('[Wrapped] share signing failed:', e?.message || e); }
+    return {
+        count: col.items.length,
+        items: items.map(({ id, type, subtype, title, band_name, photos, hero_color }) => ({ id, type, subtype, title, band_name, photos: (photos || []).slice(0, 1), hero_color })),
+        urls,
+    };
+}
+
+async function ownerNameForShare() {
+    try {
+        const uid = window.currentUser?.id || (await supabase.auth.getSession()).data.session?.user?.id;
+        if (!uid) return null;
+        const { data, error } = await supabase.from('profiles').select('display_name, username').eq('id', uid).maybeSingle();
+        if (error) console.warn('[Wrapped] owner name lookup failed:', error.message);
+        return String(data?.display_name || data?.username || '').trim() || null;
+    } catch (e) { console.warn('[Wrapped] owner name lookup failed:', e?.message || e); return null; }
+}
+
+// Left out on purpose (as in wrapped-card.js): buddies and the next show.
+async function personalPayload(d, col) {
+    const v = d.venue;
+    const row = v ? (window.resolveVenue?.(v.gig) || null) : null;
+    const info = row ? { city: row.city, country: row.country || row.nation, capacity: row.capacity, latitude: row.latitude ?? row.lat, longitude: row.longitude ?? row.lng } : null;
+    const collection = await signCollectionForShare(col);
+    const owner = await ownerNameForShare();
+    const build = (caps) => snapshotOf({
+        v: 2, owner, year: d.year, shows: d.shows, artists: d.artists, venues: d.venues, prevArtists: d.prevArtists,
+        top: d.top, venue: v ? { ...v, info } : null,
+        months: d.months, busiestIdx: d.busiestIdx, busiestCount: d.busiestCount,
+        monthArtists: d.monthArtists.slice(0, caps.month),
+        artistList: d.artistList.slice(0, caps.headliners),
+        actList: d.actList.filter(a => imgList(a.gig).length).slice(0, caps.acts),
+        firstTimerList: d.firstTimerList.slice(0, caps.fresh), firstTimerCount: (d.firstTimerCount ?? d.firstTimerList.length),
+        spreadTotal: d.artists,
+        collection: collection ? { ...collection, items: collection.items.slice(0, caps.items) } : null,
+    });
+    let out;
+    for (const caps of [{ month: 12, headliners: 40, acts: 80, fresh: 24, items: 60 }, { month: 8, headliners: 24, acts: 40, fresh: 12, items: 30 }, { month: 6, headliners: 12, acts: 20, fresh: 6, items: 20 }]) {
+        out = build(caps);
+        if (new TextEncoder().encode(JSON.stringify(out)).length <= SNAP_MAX_BYTES) break;
+    }
+    return out;
+}
+
+async function tryCopy(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
+}
+async function copyShareLink(url) {
+    if (await tryCopy(url)) window.showToast?.('Link copied', 'success');
+    else window.prompt('Copy this link', url);
+}
+
+// Returns the share URL (or null). The button turns into "Copy link" with a "Revoke" beside it.
+async function publishToWrappedPage(build, btn, onRevoked) {
+    const label = btn?.textContent;
+    if (btn) { btn.disabled = true; btn.textContent = 'Publishing…'; }
+    try {
+        const { year, payload } = await build();
+        const { data: token, error } = await supabase.rpc('save_wrapped_share', { p_year: year, p_payload: payload });
+        if (error || !token) throw error || new Error('no token returned');
+        const url = new URL(`wrapped.html?t=${token}`, document.baseURI).href;
+        window.showToast?.((await tryCopy(url)) ? 'Published — link copied' : 'Published — tap Copy link', 'success');
+        if (btn) {
+            btn.disabled = false; btn.textContent = 'Copy link';
+            btn.insertAdjacentHTML('afterend', pillGhost('Revoke', 'data-act="revoke"'));
+            const rb = btn.nextElementSibling;
+            rb.addEventListener('click', async () => {
+                rb.disabled = true;
+                const { error: rerr } = await supabase.rpc('revoke_wrapped_share', { p_year: year });
+                if (rerr) { rb.disabled = false; window.showToast?.('Couldn’t revoke — try again', 'error'); return; }
+                rb.remove(); btn.textContent = label;
+                window.showToast?.('Link revoked', 'success');
+                onRevoked?.();
+            });
+        }
+        window.track?.('wrapped_published', { year });
+        return url;
+    } catch (e) {
+        console.warn('[Wrapped] publish failed:', e?.message || e);
+        const m = e?.message || '';
+        window.showToast?.(/not allowed|not signed in/i.test(m) ? 'Admins only' : /bad payload/i.test(m) ? 'Snapshot too large to publish' : 'Couldn’t publish — try again', 'error');
+        if (btn) { btn.disabled = false; btn.textContent = label; }
+        return null;
+    }
+}
+const pillGhost = (label, attrs = '') => `<button type="button" ${attrs} style="background:transparent;color:#fff;border:2px solid rgba(255,255,255,.8);border-radius:999px;padding:12px 24px;font-size:14px;font-weight:900;letter-spacing:.04em;text-transform:uppercase;cursor:pointer;margin:6px 8px 0 0">${label}</button>`;
+
+function bandCardSpec(d) {
+    const lines = [];
+    if (d.busiestCount > 0) lines.push(`Busiest month: ${MONTHS_FULL[d.busiestIdx]} · ${plural(d.busiestCount, 'show')}`);
+    if (d.songs?.top?.[0]) lines.push(`Most played: ${d.songs.top[0].name} · ${d.songs.top[0].n}×`);
+    if (d.releases?.length) lines.push(plural(d.releases.length, 'new release') + ` in ${d.year}`);
+    const third = d.fans?.visits > 0 ? { n: d.fans.visits, label: 'GigList fans' } : d.countries > 1 ? { n: d.countries, label: 'countries' } : { n: d.cities, label: d.cities === 1 ? 'city' : 'cities' };
+    return {
+        eyebrow: `${d.year} Wrapped`, title: `${d.band} live`,
+        stats: [{ n: d.shows, label: d.shows === 1 ? 'show' : 'shows' }, { n: d.venues, label: d.venues === 1 ? 'venue' : 'venues' }, third],
+        hero: { label: 'On the road', name: d.band, sub: '', img: d.image },
+        lines,
+    };
 }
 
 let _ctx = null;
@@ -805,7 +1122,9 @@ export function closeWrapped() {
     document.body.style.overflow = '';
     _prevFocus?.focus?.();
     const bandRows = _ctx?.band ? _ctx.all : null;
+    const wasShared = !!_ctx?.shared;
     _ctx = null;
+    if (wasShared) { sharedEndScreen(); return; }
     // Re-render the banner so its copy switches to "watch again"
     if (bandRows) initBandWrappedBanner(bandRows);
     else if (window.journalData) initWrappedBanner(window.journalData);
@@ -814,6 +1133,7 @@ export function closeWrapped() {
 function mountStory(ctx, label) {
     document.getElementById(OVERLAY_ID)?.remove();
     _prevFocus = document.activeElement;
+    _cardCache.clear();
     _ctx = ctx;
 
     const overlay = document.createElement('div');
@@ -1277,6 +1597,8 @@ function buildBandSlides(d) {
     slides.push({
         bg: 'linear-gradient(160deg,#4338ca,#7c3aed 60%,#db2777)',
         html: () => {
+            if (d.shared) return eyebrow(`${d.band} · ${d.year}`) + headline('Made with GigList.') +
+                `<div class="w-in" style="--d:.4s;margin-top:14px">${pill('Open GigList', 'data-act="open"')}</div>`;
             const up = d.upcoming;
             const canTag = !!window._bandAttendance?.canTag;
             return eyebrow(`${d.band} · ${d.year}`) +
@@ -1284,9 +1606,15 @@ function buildBandSlides(d) {
                     : headline('Were you there?') + sub(canTag ? 'Tag the shows you saw and add them to your journal.' : 'Meet the fans who were.', .25)) +
                 `<div class="w-in" style="--d:.5s;margin-top:14px">` +
                 (up ? pill('View show', 'data-act="view"') : '') +
-                (canTag ? pill('Tag my shows', 'data-act="tag"') : '') + pill('Meet the fans', 'data-act="fans"') + `</div>`;
+                (canTag ? pill('Tag my shows', 'data-act="tag"') : '') + pill('Meet the fans', 'data-act="fans"') +
+                pill('Share this year', 'data-act="share-year"') + `</div>`;
         },
         after: (stage) => {
+            stage.querySelector('[data-act="open"]')?.addEventListener('click', () => { location.href = new URL('./', document.baseURI).href; });
+            if (d.shared) return;
+            const card = prepareCard(`band|${d.band}|${d.year}`, bandCardSpec(d));
+            stage.querySelector('[data-act="share-year"]')?.addEventListener('click', () =>
+                shareCard(card, { title: `${d.band} in ${d.year}`, text: `${d.band} in ${d.year} #GigList`, filename: `giglist-wrapped-${bandSlug(d.band)}-${d.year}.png` }));
             stage.querySelector('[data-act="view"]')?.addEventListener('click', () => {
                 const key = d.upcoming?.['Journal Key']?.toString().trim();
                 closeWrapped();
@@ -1376,6 +1704,44 @@ export function initWrappedBanner(all) {
         `<span aria-hidden="true" style="font-size:26px">✨</span>`;
     banner.addEventListener('click', () => openWrapped(year));
     anchor.parentElement.insertBefore(banner, anchor);
+}
+
+
+// ─── SHARED VIEWER ───────────────────────────────────────────────────────────
+// Entry point for wrapped.html?t=<guid>. Reads one saved snapshot via get_wrapped_share (public, token-gated).
+function sharedMessage(text, replay) {
+    let el = document.getElementById('w-msg');
+    if (!el) { el = document.createElement('div'); el.id = 'w-msg'; document.body.appendChild(el); }
+    el.textContent = text;
+    if (replay) {
+        const b = document.createElement('div');
+        b.innerHTML = pill('Watch again', 'data-act="replay"');
+        b.querySelector('button').addEventListener('click', replay);
+        el.appendChild(b);
+    }
+}
+let _sharedRun = null;
+function sharedEndScreen() { sharedMessage('Thanks for watching.', () => _sharedRun?.()); }
+
+export async function openSharedWrapped(token) {
+    token = String(token || '').trim();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(token)) { sharedMessage('This Wrapped link isn’t valid.'); return; }
+    try {
+        const { data: payload, error } = await supabase.rpc('get_wrapped_share', { p_token: token });
+        if (error || !payload || !payload.year) { sharedMessage('This Wrapped link has expired or doesn’t exist.'); return; }
+        const { collection, ...rest } = payload;
+        // The payload never carries buddies or the next show; fill the fields the slides expect.
+        const d = { buddies: [], upcoming: null, monthArtists: [], artistList: [], actList: [], firstTimerList: [], months: Array(12).fill(0), ...rest, shared: true };
+        _sharedRun = () => {
+            document.getElementById('w-msg')?.remove();
+            injectStyles();
+            mountStory({ year: d.year, data: d, slides: buildSlides(d, collection || null), index: 0, state: {}, shared: true }, `${d.year} Wrapped`);
+        };
+        _sharedRun();
+    } catch (e) {
+        console.warn('[Wrapped] shared load failed:', e?.message || e);
+        sharedMessage('Couldn’t load this Wrapped. Try again in a moment.');
+    }
 }
 
 if (typeof window !== 'undefined') { window.openWrapped = (y) => openWrapped(y); window.openBandWrapped = (y) => openBandWrapped(y); }
