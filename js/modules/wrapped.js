@@ -16,6 +16,7 @@
 import { escapeHtml, parseDate, parseActList, normalizeArtist, isFestivalRow, countryToFlag } from './utils.js';
 import { supabase } from './supabase.js';
 import { getCompanionsForGig, loadPerformances, deriveType } from './data.js';
+import { deepSlides, bandPayload, setsFor, yearSlides } from './wrapped-band-share.js';
 
 const MIN_SHOWS  = 5;                 // shows needed in the year to unlock Wrapped
 const MIN_FIRST_TIMERS_SLIDE = 3;     // "fresh faces" slide needs at least this many
@@ -1015,12 +1016,12 @@ async function copyShareLink(url) {
 }
 
 // Returns the share URL (or null). The button turns into "Copy link" with a "Revoke" beside it.
-async function publishToWrappedPage(build, btn, onRevoked) {
+async function publishToWrappedPage(build, btn, onRevoked, band) {
     const label = btn?.textContent;
     if (btn) { btn.disabled = true; btn.textContent = 'Publishing…'; }
     try {
         const { year, payload } = await build();
-        const { data: token, error } = await supabase.rpc('save_wrapped_share', { p_year: year, p_payload: payload });
+        const { data: token, error } = await supabase.rpc(band ? 'save_wrapped_band_share' : 'save_wrapped_share', { ...(band && { p_band: band }), p_year: year, p_payload: payload });
         if (error || !token) throw error || new Error('no token returned');
         const url = new URL(`wrapped.html?t=${token}`, document.baseURI).href;
         window.showToast?.((await tryCopy(url)) ? 'Published — link copied' : 'Published — tap Copy link', 'success');
@@ -1030,7 +1031,7 @@ async function publishToWrappedPage(build, btn, onRevoked) {
             const rb = btn.nextElementSibling;
             rb.addEventListener('click', async () => {
                 rb.disabled = true;
-                const { error: rerr } = await supabase.rpc('revoke_wrapped_share', { p_year: year });
+                const { error: rerr } = await supabase.rpc(band ? 'revoke_wrapped_band_share' : 'revoke_wrapped_share', { ...(band && { p_band: band }), p_year: year });
                 if (rerr) { rb.disabled = false; window.showToast?.('Couldn’t revoke — try again', 'error'); return; }
                 rb.remove(); btn.textContent = label;
                 window.showToast?.('Link revoked', 'success');
@@ -1250,7 +1251,7 @@ function loadBandExtras(band, year, all) {
     if (_bandExtras.has(k)) return _bandExtras.get(k);
     const p = (async () => {
         const out = { image: '', masters: [], perfs: [], att: null };
-        const keys = pastShows(all).filter(g => yearOf(g) === year).map(g => g['Journal Key']).filter(Boolean);
+        const keys = pastShows(all).filter(g => [year, year - 1].includes(yearOf(g))).map(g => g['Journal Key']).filter(Boolean);
         await Promise.all([
             (async () => {
                 try {
@@ -1432,6 +1433,8 @@ function computeBandWrapped(year, all, ex = {}) {
         months, busiestIdx, busiestCount, busiestShows,
         songs, lenByKind, timeline, media, fans, releases, milestones, upcoming,
         image: ex.image || imgList(gigs[0])[0] || '',
+        prevSets: setsFor(ex.perfs, prev.filter(g => kindOf(g) !== 'media'), a => normalizeArtist(a) === bandKey),
+        sets: sets.map(st => ({ date: st.gig.Date, venue: st.gig.OfficialVenue || st.gig.Venue || '', songs: st.songs })),
     };
 }
 
@@ -1444,7 +1447,7 @@ function buildBandSlides(d) {
     slides.push({
         bg: 'linear-gradient(160deg,#4338ca,#7c3aed 60%,#db2777)',
         html: () => (d.image ? `<img class="w-in" src="${escapeHtml(d.image)}" alt="" width="88" height="88" style="--d:0s;width:88px;height:88px;border-radius:50%;object-fit:cover;border:3px solid #fff;margin:0 0 14px">` : '') +
-            eyebrow(`${d.band} · ${d.year}`) + headline(`${band} played`, .05) + bigNum(d.shows) + sub(`show${s1(d.shows)} in ${d.year}.`),
+            eyebrow(`${d.band} · ${d.year}`) + headline(`${band} played`, .05) + bigNum(d.shows) + sub(`show${s1(d.shows)} in ${d.year}.`) + (d.shared ? sub('Tap to continue.', .8) : ''),
     });
 
     // 2. On the road — the Explorer card as a slide: static map with a pin per venue, counts, flags
@@ -1593,12 +1596,16 @@ function buildBandSlides(d) {
         });
     }
 
+    slides.push(...deepSlides(d, { eyebrow, headline, sub }));
+
+    slides.push(...yearSlides(d, { eyebrow, headline, sub, chip }));
+
     // 7. Finale — the next show if there is one, and the two things a fan can do from here
     slides.push({
         bg: 'linear-gradient(160deg,#4338ca,#7c3aed 60%,#db2777)',
         html: () => {
-            if (d.shared) return eyebrow(`${d.band} · ${d.year}`) + headline('Made with GigList.') +
-                `<div class="w-in" style="--d:.4s;margin-top:14px">${pill('Open GigList', 'data-act="open"')}</div>`;
+            if (d.shared) return eyebrow(`${d.band} · ${d.year}`) + headline('Which shows were yours?') + sub('Keep your own gig history on GigList.', .25) +
+                `<div class="w-in" style="--d:.4s;margin-top:14px">${pill('Sign up to GigList', 'data-act="open"')}</div>`;
             const up = d.upcoming;
             const canTag = !!window._bandAttendance?.canTag;
             return eyebrow(`${d.band} · ${d.year}`) +
@@ -1607,11 +1614,19 @@ function buildBandSlides(d) {
                 `<div class="w-in" style="--d:.5s;margin-top:14px">` +
                 (up ? pill('View show', 'data-act="view"') : '') +
                 (canTag ? pill('Tag my shows', 'data-act="tag"') : '') + pill('Meet the fans', 'data-act="fans"') +
-                pill('Share this year', 'data-act="share-year"') + `</div>`;
+                pill('Share this year', 'data-act="share-year"') +
+                pillGhost('Publish to Wrapped page', 'data-act="publish" hidden') + `</div>`;
         },
         after: (stage) => {
             stage.querySelector('[data-act="open"]')?.addEventListener('click', () => { location.href = new URL('./', document.baseURI).href; });
             if (d.shared) return;
+            revealAdminButton(stage);
+            const pub = stage.querySelector('[data-act="publish"]');
+            let shareUrl = null;
+            pub?.addEventListener('click', async () => {
+                if (shareUrl) { await copyShareLink(shareUrl); return; }
+                shareUrl = await publishToWrappedPage(async () => ({ year: d.year, payload: bandPayload(d) }), pub, () => { shareUrl = null; }, d.band);
+            });
             const card = prepareCard(`band|${d.band}|${d.year}`, bandCardSpec(d));
             stage.querySelector('[data-act="share-year"]')?.addEventListener('click', () =>
                 shareCard(card, { title: `${d.band} in ${d.year}`, text: `${d.band} in ${d.year} #GigList`, filename: `giglist-wrapped-${bandSlug(d.band)}-${d.year}.png` }));
@@ -1727,8 +1742,19 @@ export async function openSharedWrapped(token) {
     token = String(token || '').trim();
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(token)) { sharedMessage('This Wrapped link isn’t valid.'); return; }
     try {
-        const { data: payload, error } = await supabase.rpc('get_wrapped_share', { p_token: token });
+        let { data: payload, error } = await supabase.rpc('get_wrapped_share', { p_token: token });
+        if (!payload) ({ data: payload, error } = await supabase.rpc('get_wrapped_band_share', { p_token: token }));
         if (error || !payload || !payload.year) { sharedMessage('This Wrapped link has expired or doesn’t exist.'); return; }
+        if (payload.kind === 'band') {
+            const b = { ...payload, shared: true };
+            _sharedRun = () => {
+                document.getElementById('w-msg')?.remove();
+                injectStyles();
+                mountStory({ year: b.year, data: b, slides: buildBandSlides(b), index: 0, state: {}, shared: true }, `${b.band} ${b.year} Wrapped`);
+            };
+            _sharedRun();
+            return;
+        }
         const { collection, ...rest } = payload;
         // The payload never carries buddies or the next show; fill the fields the slides expect.
         const d = { buddies: [], upcoming: null, monthArtists: [], artistList: [], actList: [], firstTimerList: [], months: Array(12).fill(0), ...rest, shared: true };

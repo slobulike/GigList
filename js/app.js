@@ -1,9 +1,8 @@
 /**
  * GigList Core Engine
- * v10.6.6 — 2026-12-10
+ * v10.6.7 — 2026-12-27
  * ------------------------------------------------------------------
- * ✅ Fixed sharing for personal wrapped mode
- * ✅ Added sharing for wrapped band mode
+ * ✅ Band mode wrapped - enhanced and shareable
  * ------------------------------------------------------------------
  */
 
@@ -47,7 +46,7 @@ import { syncPushSubscription, initPushUI } from './modules/push.js';
 // Expose on window so profile.js can call it without a direct import
 window.checkNudgeTrigger = checkNudgeTrigger;
 
-const APP_VERSION = "10.6.6";
+const APP_VERSION = "10.6.7";
 
 // Columns of profiles that the app is allowed to read (see the column grants
 // in Supabase). home_lat / home_lng / home_label are deliberately excluded:
