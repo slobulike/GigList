@@ -1,13 +1,11 @@
 // Band Wrapped extras: stat slides, public snapshot, and year-over-year comparisons.
 import { escapeHtml } from './utils.js';
 
-const key = (t) => String(t ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '');
-const short = (d) => String(d ?? '').slice(0, 5);
+// Same rule as computeBandWrapped's songKey: letters and digits in any script ("Aint" = "Ain't").
+// (An ASCII-only key turned non-Latin titles into '' and dropped them from the song slides.)
+const key = (t) => { const s = String(t ?? '').toLowerCase().trim(); return s.replace(/[^\p{L}\p{M}\p{N}]+/gu, '') || s; };
 const escapeAttr = (v) => escapeHtml(String(v ?? '')).replace(/'/g, '&#39;');
-const safeHexOrRgb = (v, fallback) => {
-    const s = String(v ?? '').trim();
-    return /^(#[0-9a-f]{3,8}|rgba?\([^)]+\))$/i.test(s) ? s : fallback;
-};
+
 const BAND_SNAP_MAX_BYTES = 250000;
 
 export function deepSlides(d, { eyebrow, headline, sub, chip }) {
@@ -62,25 +60,14 @@ export function deepSlides(d, { eyebrow, headline, sub, chip }) {
         },
     };
 
-    // Each show's set split into staples, rotation and rarities
-    const byKey = new Map(rows.map(r => [key(r.name), r]));
-    const max = Math.max(...sets.map(s => s.songs.length));
-    const dna = {
-        bg: '#3b0764',
-        html: () => eyebrow('Setlist DNA') + headline('No two nights alike?') + sub(legend, .1) +
-            `<div style="display:flex;align-items:flex-end;gap:2px;height:38vh;width:100%;margin-top:18px">` +
-            sets.map(s => `<div title="${escapeAttr(`${s.venue} ${s.date}`)}" style="flex:1;display:flex;flex-direction:column;height:${s.songs.length / max * 100}%">` +
-                ['#f472b6', '#fbbf24', '#fff'].map(c => `<span style="flex:${s.songs.filter(n => colour(byKey.get(key(n))) === c).length};background:${c}"></span>`).join('') +
-                `</div>`).join('') + `</div>` +
-            `<p style="display:flex;justify-content:space-between;width:100%;font-size:11px;font-weight:800"><span>${escapeHtml(short(sets[0].date))}</span><span>${escapeHtml(short(sets[sets.length - 1].date))}</span></p>`,
-    };
-
-    // Ironclad staples (every show) + tour bust-outs (played once this year, absent last year)
-    const out = [matrix, dna];
-
-    const top = [...pairs.values()].filter(p => p.n > 1).sort((a, b) => b.n - a.n).slice(0, 6);
-    if (top.length) {
-        out.push({
+    // (Setlist DNA was cut to keep the story short: the matrix and the song web say the same thing)
+    const out = [matrix];
+    const web = songWeb(d, sets, rows, pairs, colour, { eyebrow, headline, sub });
+    if (web) out.push(web);
+    else {
+        // Too few songs for a web: fall back to the list of favourite pairs
+        const top = [...pairs.values()].filter(p => p.n > 1).sort((a, b) => b.n - a.n).slice(0, 6);
+        if (top.length) out.push({
             bg: '#064e3b',
             html: () => eyebrow('What follows what') + headline('Favourite pairs.') +
                 top.map(p => `<p style="font-size:16px;font-weight:800;margin:12px 0 0">${escapeHtml(p.a)}, then ${escapeHtml(p.b)} <span style="opacity:.7">${p.n} times</span></p>`).join(''),
@@ -89,9 +76,94 @@ export function deepSlides(d, { eyebrow, headline, sub, chip }) {
     return out;
 }
 
+// ─── Song web ────────────────────────────────────────────────────────────────
+// The band at the centre, the year's most-played songs around it (staples on the inner ring, node size =
+// shows played), a faint spoke to each, and a brighter line between two songs that were played back to
+// back at two or more shows. Tap a song to read its numbers. Same geometry as wrapped.js buddyNetwork.
+const WEB_MAX = 12;
+function songWeb(d, sets, rows, pairs, colour, { eyebrow, headline, sub }) {
+    const nodes = rows.slice(0, WEB_MAX);
+    const n = nodes.length;
+    if (n < 4) return null;
+    const total = sets.length;
+    const idx = new Map(nodes.map((r, i) => [key(r.name), i]));
+
+    // Back-to-back pairs among the web's songs, both orders merged
+    const links = new Map();
+    pairs.forEach(p => {
+        const a = idx.get(key(p.a)), b = idx.get(key(p.b));
+        if (a == null || b == null || a === b) return;
+        const k = a < b ? `${a}-${b}` : `${b}-${a}`;
+        const e = links.get(k) || { a: Math.min(a, b), b: Math.max(a, b), n: 0 };
+        e.n += p.n; links.set(k, e);
+    });
+    const edges = [...links.values()].filter(e => e.n >= 2);
+    const maxEdge = Math.max(1, ...edges.map(e => e.n));
+    // What each song was most often followed by (for the tap read-out)
+    const nextOf = new Map();
+    pairs.forEach(p => { const k = key(p.a), cur = nextOf.get(k); if (!cur || p.n > cur.n) nextOf.set(k, p); });
+
+    const plays = nodes.map(r => r.at.size);
+    const maxP = Math.max(...plays), minP = Math.min(...plays);
+    const dia = (r) => 8 + (maxP === minP ? 3 : 6 * (r.at.size - minP) / (maxP - minP));
+    const staples = nodes.filter(r => colour(r) === '#fff').length;
+    const inner = n <= 6 ? 0 : Math.min(6, Math.max(3, staples));
+    const pos = nodes.map((r, i) => {
+        let rad, at, cnt, off = 0;
+        if (!inner)         { rad = 33; at = i;         cnt = n; }
+        else if (i < inner) { rad = 21; at = i;         cnt = inner; }
+        else                { rad = 38; at = i - inner; cnt = n - inner; off = Math.PI / cnt; }
+        const a = -Math.PI / 2 + off + (at / cnt) * Math.PI * 2;
+        return { r, x: 50 + rad * Math.cos(a), y: 50 + rad * Math.sin(a), d: dia(r) };
+    });
+    const f1 = (v) => v.toFixed(1);
+    const lines = pos.map(p => `<line x1="50" y1="50" x2="${f1(p.x)}" y2="${f1(p.y)}" stroke="#fff" stroke-opacity=".22" stroke-width="${(0.25 + 0.6 * p.r.at.size / total).toFixed(2)}" stroke-linecap="round"/>`)
+        .concat(edges.map(e => {
+            const A = pos[e.a], B = pos[e.b], t = e.n / maxEdge;
+            return `<line x1="${f1(A.x)}" y1="${f1(A.y)}" x2="${f1(B.x)}" y2="${f1(B.y)}" stroke="#fbbf24" stroke-opacity="${(0.35 + 0.55 * t).toFixed(2)}" stroke-width="${(0.4 + 1.1 * t).toFixed(2)}" stroke-linecap="round"/>`;
+        }));
+    const short = (t) => { const s = String(t); return s.length > 16 ? s.slice(0, 15) + '…' : s; };
+    const node = (p, i) =>
+        `<button type="button" data-song="${i}" aria-label="${escapeHtml(`${p.r.name}, ${p.r.at.size} of ${total} shows`)}" class="w-in" ` +
+        `style="--d:${(.25 + i * .05).toFixed(2)}s;position:absolute;left:${f1(p.x - p.d / 2)}%;top:${f1(p.y - p.d / 2)}%;width:${f1(p.d)}%;aspect-ratio:1;padding:0;border:0;background:none;cursor:pointer;color:inherit">` +
+        `<span style="display:flex;width:100%;height:100%;border-radius:50%;align-items:center;justify-content:center;background:${colour(p.r)};color:#3b0764;font-weight:900;font-size:clamp(9px,2.8vw,14px);box-shadow:0 0 0 2px rgba(0,0,0,.25)">${p.r.at.size}</span>` +
+        `<span aria-hidden="true" style="position:absolute;top:100%;left:-70%;width:240%;margin-top:2px;text-align:center;font-size:9px;font-weight:800;line-height:1.1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 1px 3px rgba(0,0,0,.6)">${escapeHtml(short(p.r.name))}</span></button>`;
+    const img = typeof d.image === 'string' && /^https?:\/\//i.test(d.image) ? d.image : '';
+    const centre = `<div class="w-in" style="--d:.1s;position:absolute;left:42%;top:42%;width:16%;aspect-ratio:1;border-radius:50%;overflow:hidden;border:2px solid #fff;box-sizing:border-box;background:#fff;color:#3b0764;display:flex;align-items:center;justify-content:center;font-weight:900;font-size:clamp(14px,4vw,22px)">` +
+        (img ? `<img src="${escapeHtml(img)}" alt="" style="width:100%;height:100%;object-fit:cover">` : escapeHtml(String(d.band || '?').charAt(0).toUpperCase())) + `</div>`;
+
+    const bestPair = [...pairs.values()].sort((a, b) => b.n - a.n)[0];
+    const idle = bestPair && bestPair.n > 1
+        ? `Most played back to back: ${bestPair.a}, then ${bestPair.b} (${bestPair.n} times). Tap a song.`
+        : 'Tap a song.';
+    const readout = (i) => {
+        const r = nodes[i], nx = nextOf.get(key(r.name));
+        const pct = Math.round(r.at.size / total * 100);
+        return `${r.name}: played at ${r.at.size} of ${total} shows (${pct}%).` + (nx && nx.n > 1 ? ` Usually followed by ${nx.b} (${nx.n} times).` : '');
+    };
+
+    return {
+        bg: '#3b0764',
+        html: () => eyebrow('How the set fits together') + headline('The song web.') +
+            sub('Bigger and nearer the middle: played more. Gold lines: played back to back.', .1) +
+            `<div style="position:relative;width:min(100%,42vh,360px);aspect-ratio:1;margin:6px auto 8px">` +
+            `<svg class="w-in" style="--d:.15s;position:absolute;inset:0;width:100%;height:100%" viewBox="0 0 100 100" aria-hidden="true">${lines.join('')}</svg>` +
+            centre + pos.map(node).join('') + `</div>` +
+            `<p data-read aria-live="polite" style="font-size:13px;font-weight:800;min-height:36px;margin:14px 0 0;text-align:center">${escapeHtml(idle)}</p>`,
+        after: (stage) => {
+            const read = stage.querySelector('[data-read]');
+            stage.querySelectorAll('[data-song]').forEach(b => b.addEventListener('click', () => {
+                stage.querySelectorAll('[data-song]').forEach(x => x.firstElementChild.style.outline = '');
+                b.firstElementChild.style.outline = '3px solid #fff';
+                if (read) read.textContent = readout(Number(b.dataset.song));
+            }));
+        },
+    };
+}
+
 // Public snapshot: no buddies, no "you were there", no next show, capped for RPC limits
 export function bandPayload(d) {
-    const { upcoming, venueList, fans, ...rest } = d;
+    const { upcoming, venueList, fans, you, ...rest } = d;   // `you` = the viewer's own shows: never shared
     const best = fans?.best;
     const base = {
         ...rest, v: 1, kind: 'band',
@@ -144,7 +216,7 @@ function summarise(sets) {
         e.n++; songs.set(k, e);
     }));
     songs.forEach(e => { e.pct = Math.round(e.n / sets.length * 100); });
-    // Rotation: share of each night's songs that were not played at the show before
+    // Rotation ("Songs swapped per show"): average share of each night's songs not played at the previous show with a setlist
     const fresh = keys.slice(1).map((set, i) => [...set].filter(k => !keys[i].has(k)).length / Math.max(1, set.size));
     const lens = sets.map(s => s.songs.length).sort((a, b) => a - b);
     return {
@@ -162,39 +234,43 @@ export function yearSlides(d, { eyebrow, headline, sub, chip }) {
         ? chip
         : (t) => `<span style="background:rgba(255,255,255,.14);border-radius:999px;padding:6px 12px;font-size:12px;font-weight:700">${escapeHtml(t)}</span>`;
     const only = (a, b) => [...a.songs].filter(([k]) => !b.songs.has(k)).map(([, v]) => v).sort((x, z) => z.n - x.n);
-    const list = (bg, title, rows, line) => ({
-        bg: safeHexOrRgb(bg, '#1f2937'),
-        html: () => eyebrow(`${y} against ${p}`) + headline(escapeHtml(title)) + sub(escapeHtml(line), .2) +
-            `<div data-list style="display:flex;flex-wrap:wrap;gap:6px;max-height:48vh;overflow:auto;width:100%;margin-top:14px">` +
-            rows.map(r => pillChip(`${r.name} ${r.n}×`)).join('') + `</div>`,
-        after: (stage) => stage.querySelector('[data-list]')?.addEventListener('click', e => e.stopPropagation()),
-    });
     const added = only(now, then), dropped = only(then, now);
     const out = [];
-    if (added.length) out.push(list('#7c2d12', `${added.length} not played in ${p}.`, added, `Played in ${y}, with how many shows.`));
-    if (dropped.length) out.push(list('#1f2937', `${dropped.length} rested.`, dropped, `Played in ${p} but not in ${y}.`));
 
+    // In and out: songs back (or new) this year, and songs rested — one slide, two scrolling lists
+    if (added.length || dropped.length) {
+        const group = (title, line, rows, delay) => rows.length
+            ? `<div class="w-in" style="--d:${delay}s;width:100%;margin:0 0 14px"><p style="font-size:20px;font-weight:900;margin:0 0 2px">${escapeHtml(title)}</p>` +
+              `<p style="font-size:13px;font-weight:600;opacity:.8;margin:0 0 8px">${escapeHtml(line)}</p>` +
+              `<div data-list style="display:flex;flex-wrap:wrap;gap:6px;max-height:20vh;overflow:auto">${rows.map(r => pillChip(`${r.name} ${r.n}×`)).join('')}</div></div>`
+            : '';
+        out.push({
+            bg: '#7c2d12',
+            html: () => eyebrow(`${y} against ${p}`) + headline('In and out.') +
+                group(`${added.length} in`, `Played in ${y}, not in ${p} (with how many shows).`, added, .2) +
+                group(`${dropped.length} rested`, `Played in ${p}, not in ${y}.`, dropped, .35),
+            after: (stage) => stage.querySelectorAll('[data-list]').forEach(el => el.addEventListener('click', e => e.stopPropagation())),
+        });
+    }
+
+    // The two years: the headline numbers, then the songs whose share of shows moved most
     const movers = [...now.songs].filter(([k]) => then.songs.has(k))
         .map(([k, v]) => ({ name: v.name, a: then.songs.get(k).pct, b: v.pct }))
-        .filter(m => m.a !== m.b).sort((x, z) => Math.abs(z.b - z.a) - Math.abs(x.b - x.a)).slice(0, 8);
-    if (movers.length) out.push({
-        bg: '#0c4a6e',
-        html: () => eyebrow(`${y} against ${p}`) + headline('Biggest movers.') +
-            sub(`Share of shows. Hollow dot: ${p}. Solid dot: ${y}.`, .1) +
-            movers.map(m => {
-                const dot = (at, fill) => `<i style="position:absolute;left:${at}%;top:2px;width:12px;height:12px;margin-left:-6px;box-sizing:border-box;border-radius:50%;border:2px solid #fff;background:${fill}"></i>`;
-                return `<div style="width:100%;margin-top:12px"><p style="display:flex;justify-content:space-between;gap:8px;font-size:13px;font-weight:800;margin:0 0 4px"><span>${escapeHtml(m.name)}</span><span>${m.a}% to ${m.b}%</span></p>` +
-                    `<div style="position:relative;height:16px;margin:0 6px"><i style="position:absolute;top:7px;height:2px;background:rgba(255,255,255,.5);left:${Math.min(m.a, m.b)}%;width:${Math.abs(m.b - m.a)}%"></i>${dot(m.a, '#0c4a6e')}${dot(m.b, '#fff')}</div></div>`;
-            }).join(''),
-    });
-
-    const row = (label, a, b) => `<tr><th style="text-align:left;padding:14px 0;font-size:14px">${escapeHtml(label)}</th><td style="font-size:22px;opacity:.7">${escapeHtml(a)}</td><td style="font-size:34px;font-weight:900">${escapeHtml(b)}</td></tr>`;
+        .filter(m => m.a !== m.b).sort((x, z) => Math.abs(z.b - z.a) - Math.abs(x.b - x.a)).slice(0, 4);
+    const row = (label, a, b) => `<tr><th style="text-align:left;padding:8px 0;font-size:13px">${escapeHtml(label)}</th><td style="font-size:18px;opacity:.7">${escapeHtml(a)}</td><td style="font-size:26px;font-weight:900">${escapeHtml(b)}</td></tr>`;
+    const dot = (at, fill) => `<i style="position:absolute;left:${at}%;top:2px;width:12px;height:12px;margin-left:-6px;box-sizing:border-box;border-radius:50%;border:2px solid #fff;background:${fill}"></i>`;
     out.push({
         bg: '#312e81',
         html: () => eyebrow('How much it changed') + headline('The two years.') +
-            `<table style="width:100%;text-align:right;margin-top:16px"><tr><td></td><th>${p}</th><th>${y}</th></tr>` +
+            `<table class="w-in" style="--d:.15s;width:100%;text-align:right;margin-top:4px"><tr><td></td><th>${p}</th><th>${y}</th></tr>` +
             row('Shows with setlists', then.shows, now.shows) + row('Different songs', then.songs.size, now.songs.size) +
-            row('Typical set length', then.median, now.median) + row('New since the previous show', `${then.change}%`, `${now.change}%`) + `</table>`,
+            row('Typical set length', then.median, now.median) + row('Songs swapped per show', `${then.change}%`, `${now.change}%`) + `</table>` +
+            (movers.length
+                ? `<div class="w-in" style="--d:.4s;width:100%;margin-top:14px"><p style="font-size:11px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;opacity:.75;margin:0 0 2px">Biggest movers · share of shows</p>` +
+                  `<p style="font-size:11px;opacity:.7;margin:0 0 4px">Hollow dot: ${p}. Solid dot: ${y}.</p>` +
+                  movers.map(m => `<div style="width:100%;margin-top:8px"><p style="display:flex;justify-content:space-between;gap:8px;font-size:12px;font-weight:800;margin:0 0 3px"><span>${escapeHtml(m.name)}</span><span>${m.a}% to ${m.b}%</span></p>` +
+                      `<div style="position:relative;height:16px;margin:0 6px"><i style="position:absolute;top:7px;height:2px;background:rgba(255,255,255,.5);left:${Math.min(m.a, m.b)}%;width:${Math.abs(m.b - m.a)}%"></i>${dot(m.a, '#312e81')}${dot(m.b, '#fff')}</div></div>`).join('') + `</div>`
+                : ''),
     });
     return out;
 }
