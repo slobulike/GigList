@@ -1,24 +1,37 @@
-// Band Wrapped extras: two stat slides and the public snapshot.
+// Band Wrapped extras: stat slides, public snapshot, and year-over-year comparisons.
 import { escapeHtml } from './utils.js';
 
-const key = (t) => String(t).toLowerCase().replace(/[^a-z0-9]+/g, '');
-const short = (d) => String(d).slice(0, 5);
+const key = (t) => String(t ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+const short = (d) => String(d ?? '').slice(0, 5);
+const escapeAttr = (v) => escapeHtml(String(v ?? '')).replace(/'/g, '&#39;');
+const safeHexOrRgb = (v, fallback) => {
+    const s = String(v ?? '').trim();
+    return /^(#[0-9a-f]{3,8}|rgba?\([^)]+\))$/i.test(s) ? s : fallback;
+};
+const BAND_SNAP_MAX_BYTES = 250000;
 
-export function deepSlides(d, { eyebrow, headline, sub }) {
+export function deepSlides(d, { eyebrow, headline, sub, chip }) {
     const sets = d.sets || [];
     if (sets.length < 3) return [];
+    const pillChip = typeof chip === 'function'
+        ? chip
+        : (t) => `<span style="background:rgba(255,255,255,.14);border-radius:999px;padding:6px 12px;font-size:12px;font-weight:700">${escapeHtml(t)}</span>`;
+
     const songs = new Map(), pairs = new Map();
     sets.forEach((s, i) => s.songs.forEach((name, j) => {
         const k = key(name);
+        if (!k) return;
         if (!songs.has(k)) songs.set(k, { name, at: new Set() });
         songs.get(k).at.add(i);
         const next = s.songs[j + 1];
-        if (next) {
-            const p = `${k}>${key(next)}`;
+        const nk = key(next);
+        if (next && nk && nk !== k) {
+            const p = `${k}>${nk}`;
             const e = pairs.get(p) || { a: name, b: next, n: 0 };
             e.n++; pairs.set(p, e);
         }
     }));
+
     const rows = [...songs.values()].sort((a, b) => b.at.size - a.at.size || a.name.localeCompare(b.name));
     // white = staple (75%+ of shows), amber = rotation, pink = rarity (under 25%)
     const colour = (r) => r.at.size >= sets.length * .75 ? '#fff' : r.at.size >= sets.length * .25 ? '#fbbf24' : '#f472b6';
@@ -30,17 +43,21 @@ export function deepSlides(d, { eyebrow, headline, sub }) {
             `<p data-read aria-live="polite" style="font-size:13px;font-weight:800;min-height:34px;margin:8px 0">Scroll, then tap any square.</p>` +
             `<div data-grid style="width:100%;max-height:48vh;overflow:auto;overscroll-behavior:contain">` +
             rows.map((r, y) => `<div style="display:flex;gap:2px;margin-bottom:2px;width:max-content">` +
-                `<span style="position:sticky;left:0;background:#0b1f4d;width:132px;flex:none;font-size:11px;line-height:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(r.name)} <b>${r.at.size}</b></span>` +
+                `<span title="${escapeAttr(`${r.name} (${r.at.size})`)}" style="position:sticky;left:0;background:#0b1f4d;width:132px;flex:none;font-size:11px;line-height:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(r.name)} <b>${r.at.size}</b></span>` +
                 sets.map((s, x) => `<i data-c="${y},${x}" style="width:14px;height:14px;flex:none;border-radius:3px;background:${r.at.has(x) ? colour(r) : 'rgba(255,255,255,.1)'}"></i>`).join('') +
                 `</div>`).join('') + `</div>`,
         after: (stage) => {
-            stage.querySelector('[data-grid]').addEventListener('click', (e) => {
+            stage.querySelector('[data-grid]')?.addEventListener('click', (e) => {
                 e.stopPropagation();   // don't advance the story
-                const c = e.target.dataset.c;
+                const cell = e.target.closest?.('[data-c]');
+                const c = cell?.dataset.c;
                 if (!c) return;
                 const [y, x] = c.split(',').map(Number), r = rows[y], s = sets[x];
-                stage.querySelector('[data-read]').textContent =
-                    `${r.name}: ${r.at.has(x) ? 'played' : 'not played'} at ${s.venue}, ${s.date}`;
+                if (!r || !s) return;
+                const readEl = stage.querySelector('[data-read]');
+                if (readEl) {
+                    readEl.textContent = `${r.name}: ${r.at.has(x) ? 'played' : 'not played'} at ${s.venue}, ${s.date}`;
+                }
             });
         },
     };
@@ -52,32 +69,56 @@ export function deepSlides(d, { eyebrow, headline, sub }) {
         bg: '#3b0764',
         html: () => eyebrow('Setlist DNA') + headline('No two nights alike?') + sub(legend, .1) +
             `<div style="display:flex;align-items:flex-end;gap:2px;height:38vh;width:100%;margin-top:18px">` +
-            sets.map(s => `<div title="${escapeHtml(s.venue)} ${escapeHtml(s.date)}" style="flex:1;display:flex;flex-direction:column;height:${s.songs.length / max * 100}%">` +
+            sets.map(s => `<div title="${escapeAttr(`${s.venue} ${s.date}`)}" style="flex:1;display:flex;flex-direction:column;height:${s.songs.length / max * 100}%">` +
                 ['#f472b6', '#fbbf24', '#fff'].map(c => `<span style="flex:${s.songs.filter(n => colour(byKey.get(key(n))) === c).length};background:${c}"></span>`).join('') +
                 `</div>`).join('') + `</div>` +
-            `<p style="display:flex;justify-content:space-between;width:100%;font-size:11px;font-weight:800"><span>${short(sets[0].date)}</span><span>${short(sets[sets.length - 1].date)}</span></p>`,
+            `<p style="display:flex;justify-content:space-between;width:100%;font-size:11px;font-weight:800"><span>${escapeHtml(short(sets[0].date))}</span><span>${escapeHtml(short(sets[sets.length - 1].date))}</span></p>`,
     };
+
+    // Ironclad staples (every show) + tour bust-outs (played once this year, absent last year)
+    const out = [matrix, dna];
 
     const top = [...pairs.values()].filter(p => p.n > 1).sort((a, b) => b.n - a.n).slice(0, 6);
-    const segues = {
-        bg: '#064e3b',
-        html: () => eyebrow('What follows what') + headline('Favourite pairs.') +
-            top.map(p => `<p style="font-size:16px;font-weight:800;margin:12px 0 0">${escapeHtml(p.a)}, then ${escapeHtml(p.b)} <span style="opacity:.7">${p.n} times</span></p>`).join(''),
-    };
-    return top.length ? [matrix, dna, segues] : [matrix, dna];
+    if (top.length) {
+        out.push({
+            bg: '#064e3b',
+            html: () => eyebrow('What follows what') + headline('Favourite pairs.') +
+                top.map(p => `<p style="font-size:16px;font-weight:800;margin:12px 0 0">${escapeHtml(p.a)}, then ${escapeHtml(p.b)} <span style="opacity:.7">${p.n} times</span></p>`).join(''),
+        });
+    }
+    return out;
 }
 
-// Public snapshot: no buddies, no "you were there", no next show
+// Public snapshot: no buddies, no "you were there", no next show, capped for RPC limits
 export function bandPayload(d) {
     const { upcoming, venueList, fans, ...rest } = d;
     const best = fans?.best;
-    return {
+    const base = {
         ...rest, v: 1, kind: 'band',
         fans: fans && {
             visits: fans.visits, prevVisits: fans.prevVisits, mine: 0, buddies: [],
             best: best && { count: best.count, gig: { OfficialVenue: best.gig.OfficialVenue || best.gig.Venue, Date: best.gig.Date } },
         },
     };
+    const steps = [
+        (o) => o,
+        (o) => ({ ...o, media: (o.media || []).slice(0, 12), busiestShows: (o.busiestShows || []).slice(0, 12) }),
+        (o) => ({ ...o, sets: (o.sets || []).slice(-60), prevSets: (o.prevSets || []).slice(-60) }),
+        (o) => ({ ...o, sets: (o.sets || []).slice(-30), prevSets: (o.prevSets || []).slice(-30) }),
+    ];
+    for (const shrink of steps) {
+        const candidate = shrink(base);
+        if (new TextEncoder().encode(JSON.stringify(candidate)).length <= BAND_SNAP_MAX_BYTES) return candidate;
+    }
+    return { ...base, sets: [], prevSets: [], media: [] };
+}
+
+function parseDateSortable(raw) {
+    const s = String(raw ?? '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s.replace(/-/g, '');
+    const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (!m) return '';
+    return `${m[3]}${m[2].padStart(2, '0')}${m[1].padStart(2, '0')}`;
 }
 
 // ─── This year against last year ─────────────────────────────────────────────
@@ -91,8 +132,7 @@ export function setsFor(perfs, gigs, isBand) {
         const songs = raw.split('|').map(x => x.trim()).filter(Boolean);
         if (songs.length) out.set(jk, { date: dates.get(jk), songs });
     });
-    const t = (s) => s.date.split('/').reverse().join('');
-    return [...out.values()].sort((a, b) => t(a).localeCompare(t(b)));
+    return [...out.values()].sort((a, b) => parseDateSortable(a.date).localeCompare(parseDateSortable(b.date)));
 }
 
 function summarise(sets) {
@@ -105,22 +145,29 @@ function summarise(sets) {
     }));
     songs.forEach(e => { e.pct = Math.round(e.n / sets.length * 100); });
     // Rotation: share of each night's songs that were not played at the show before
-    const fresh = keys.slice(1).map((set, i) => [...set].filter(k => !keys[i].has(k)).length / set.size);
+    const fresh = keys.slice(1).map((set, i) => [...set].filter(k => !keys[i].has(k)).length / Math.max(1, set.size));
     const lens = sets.map(s => s.songs.length).sort((a, b) => a - b);
-    return { songs, shows: sets.length, median: lens[Math.floor(lens.length / 2)],
-             change: Math.round(fresh.reduce((a, b) => a + b, 0) / fresh.length * 100) };
+    return {
+        songs,
+        shows: sets.length,
+        median: lens[Math.floor(lens.length / 2)],
+        change: Math.round(fresh.reduce((a, b) => a + b, 0) / Math.max(1, fresh.length) * 100),
+    };
 }
 
 export function yearSlides(d, { eyebrow, headline, sub, chip }) {
     if ((d.sets || []).length < 3 || (d.prevSets || []).length < 3) return [];
     const now = summarise(d.sets), then = summarise(d.prevSets), y = d.year, p = y - 1;
+    const pillChip = typeof chip === 'function'
+        ? chip
+        : (t) => `<span style="background:rgba(255,255,255,.14);border-radius:999px;padding:6px 12px;font-size:12px;font-weight:700">${escapeHtml(t)}</span>`;
     const only = (a, b) => [...a.songs].filter(([k]) => !b.songs.has(k)).map(([, v]) => v).sort((x, z) => z.n - x.n);
     const list = (bg, title, rows, line) => ({
-        bg,
-        html: () => eyebrow(`${y} against ${p}`) + headline(title) + sub(line, .2) +
+        bg: safeHexOrRgb(bg, '#1f2937'),
+        html: () => eyebrow(`${y} against ${p}`) + headline(escapeHtml(title)) + sub(escapeHtml(line), .2) +
             `<div data-list style="display:flex;flex-wrap:wrap;gap:6px;max-height:48vh;overflow:auto;width:100%;margin-top:14px">` +
-            rows.map(r => chip(`${r.name} ${r.n}×`)).join('') + `</div>`,
-        after: (stage) => stage.querySelector('[data-list]').addEventListener('click', e => e.stopPropagation()),
+            rows.map(r => pillChip(`${r.name} ${r.n}×`)).join('') + `</div>`,
+        after: (stage) => stage.querySelector('[data-list]')?.addEventListener('click', e => e.stopPropagation()),
     });
     const added = only(now, then), dropped = only(then, now);
     const out = [];
@@ -141,7 +188,7 @@ export function yearSlides(d, { eyebrow, headline, sub, chip }) {
             }).join(''),
     });
 
-    const row = (label, a, b) => `<tr><th style="text-align:left;padding:14px 0;font-size:14px">${label}</th><td style="font-size:22px;opacity:.7">${a}</td><td style="font-size:34px;font-weight:900">${b}</td></tr>`;
+    const row = (label, a, b) => `<tr><th style="text-align:left;padding:14px 0;font-size:14px">${escapeHtml(label)}</th><td style="font-size:22px;opacity:.7">${escapeHtml(a)}</td><td style="font-size:34px;font-weight:900">${escapeHtml(b)}</td></tr>`;
     out.push({
         bg: '#312e81',
         html: () => eyebrow('How much it changed') + headline('The two years.') +

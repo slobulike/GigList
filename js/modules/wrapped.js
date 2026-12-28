@@ -86,7 +86,20 @@ function ensureLeaflet() {
 }
 
 // ─── DATA ────────────────────────────────────────────────────────────────────
-const yearOf = (g) => Number(String(g.Date || '').split('/')[2]) || null;
+// Accepts DD/MM/YYYY (the app's format) and YYYY-MM-DD (imported / legacy rows)
+function parseDateParts(raw) {
+    const s = String(raw ?? '').trim();
+    let m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (m) return { day: Number(m[1]), month: Number(m[2]), year: Number(m[3]) };
+    m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    return m ? { day: Number(m[3]), month: Number(m[2]), year: Number(m[1]) } : null;
+}
+const yearOf = (g) => parseDateParts(g?.Date)?.year || null;
+const monthIdx = (g) => (parseDateParts(g?.Date)?.month || 0) - 1;     // 0–11, or -1 if unreadable
+const formatDayMonth = (date) => {
+    const p = parseDateParts(date);
+    return p ? `${p.day} ${MONTHS[p.month - 1] || ''}`.trim() : '';
+};
 const venueKeyOf = (g) => (window.venueKey ? window.venueKey(g) : g.OfficialVenue) || g.OfficialVenue || '';
 
 // ─── ACTS (headliner + notable supports + festival lineup) ───────────────────
@@ -225,10 +238,10 @@ function computeWrapped(year, all) {
 
     // Months
     const months = Array(12).fill(0);
-    gigs.forEach(g => { const m = parseInt(g.Date.split('/')[1]) - 1; if (m >= 0 && m < 12) months[m]++; });
+    gigs.forEach(g => { const m = monthIdx(g); if (m >= 0 && m < 12) months[m]++; });
     const busiestIdx = months.indexOf(Math.max(...months));
     const monthKeys = new Set();
-    gigs.filter(g => parseInt(g.Date.split('/')[1]) - 1 === busiestIdx)
+    gigs.filter(g => monthIdx(g) === busiestIdx)
         .forEach(g => actsOf(g).forEach(({ name }) => monthKeys.add(normalizeArtist(name))));
     const monthArtists = actList.filter(a => monthKeys.has(a.key))
         .sort((x, y) => Number(hasImgAct(y)) - Number(hasImgAct(x)));
@@ -345,7 +358,14 @@ const bigNum   = (n, d = .15) => `<p class="w-in" data-count="${n}" style="--d:$
 const sub      = (t, d = .3) => `<p class="w-in" style="--d:${d}s;font-size:16px;font-weight:600;opacity:.85;margin:0 0 8px">${t}</p>`;
 const pill     = (label, attrs = '') => `<button type="button" ${attrs} style="background:#fff;color:#111827;border:0;border-radius:999px;padding:14px 26px;font-size:14px;font-weight:900;letter-spacing:.04em;text-transform:uppercase;cursor:pointer;margin:6px 8px 0 0">${label}</button>`;
 const plural   = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const monthsLabel = (months) => 'Shows by month: ' + months.map((c, i) => c ? `${MONTHS_FULL[i]} ${c}` : '').filter(Boolean).join(', ');
 const chip     = (t) => `<span style="background:rgba(255,255,255,.14);border-radius:999px;padding:6px 12px;font-size:12px;font-weight:700">${escapeHtml(t)}</span>`;
+
+// hero_color goes into a style attribute: allow only a plain colour, so it can't carry extra CSS
+const safeHeroColor = (v) => {
+    const c = String(v ?? '').trim();
+    return /^(#[0-9a-f]{3,8}|(rgb|hsl)a?\([\d\s.,%/]+\)|[a-z]+)$/i.test(c) ? c : '#1e293b';
+};
 
 // Circular artist image (falls back to an initial)
 const avatar = (g, seed, px) => {
@@ -353,17 +373,17 @@ const avatar = (g, seed, px) => {
     const base = `width:${px}px;height:${px}px;border-radius:50%;border:2px solid #fff;box-sizing:border-box;flex-shrink:0`;
     return u
         ? `<img src="${escapeHtml(u)}" alt="" width="${px}" height="${px}" style="${base};object-fit:cover;background:rgba(255,255,255,.2)">`
-        : `<span style="${base};display:inline-flex;align-items:center;justify-content:center;background:rgba(255,255,255,.2);font-weight:900;font-size:${Math.round(px / 2.4)}px">${escapeHtml((g?.Band || '?')[0].toUpperCase())}</span>`;
+        : `<span aria-hidden="true" style="${base};display:inline-flex;align-items:center;justify-content:center;background:rgba(255,255,255,.2);font-weight:900;font-size:${Math.round(px / 2.4)}px">${escapeHtml((g?.Band || '?')[0].toUpperCase())}</span>`;
 };
 const avatarRow = (list, seed, px, max) =>
-    `<div class="w-in" style="--d:.3s;display:flex;margin:6px 0 16px">` +
+    `<div class="w-in" role="img" aria-label="${escapeHtml(list.slice(0, max).map(a => a.name).join(', '))}" style="--d:.3s;display:flex;margin:6px 0 16px">` +
     list.slice(0, max).map((a, i) => `<span title="${escapeHtml(a.name)}" style="margin-left:${i ? -Math.round(px * .3) : 0}px">${avatar(a.gig, seed, px)}</span>`).join('') + `</div>`;
 
 // Dense, wrapping cloud of avatars (for slides where the point is "lots of them").
 // Past `max` the last tile becomes a "+N" chip rather than silently dropping the rest.
 const avatarCloud = (list, seed, px, max) => {
     const shown = list.slice(0, max), rest = list.length - shown.length;
-    return `<div style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 14px">` +
+    return `<div role="img" aria-label="${escapeHtml(shown.map(a => a.name).join(', ') + (rest > 0 ? ` and ${rest} more` : ''))}" style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 14px">` +
         shown.map((a, i) => `<span class="w-in" title="${escapeHtml(a.name)}" style="--d:${(.25 + i * .025).toFixed(3)}s">${avatar(a.gig, seed, px)}</span>`).join('') +
         (rest > 0 ? `<span class="w-in" style="--d:${(.25 + shown.length * .025).toFixed(3)}s;width:${px}px;height:${px}px;border-radius:50%;border:2px solid rgba(255,255,255,.6);box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;font-weight:900;font-size:${Math.round(px / 3)}px">+${rest}</span>` : '') +
         `</div>`;
@@ -372,7 +392,7 @@ const avatarCloud = (list, seed, px, max) => {
 // A buddy's circle: their profile photo over an initial (the overlay hides a broken <img>, leaving the initial)
 const buddyAvatar = (b, size, fontSize, gold = false) =>
     `<div style="position:relative;width:${size};height:${size};border-radius:50%;border:${gold ? '3px solid #fbbf24' : '2px solid #fff'};box-sizing:border-box;overflow:hidden;background:rgba(255,255,255,.22);display:flex;align-items:center;justify-content:center;font-weight:900;font-size:${fontSize}">` +
-    `<span>${escapeHtml((b.name || '?')[0].toUpperCase())}</span>` +
+    `<span aria-hidden="true">${escapeHtml((b.name || '?')[0].toUpperCase())}</span>` +
     (b.avatar ? `<img src="${escapeHtml(b.avatar)}" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover">` : '') + `</div>`;
 
 // "Connected" view of the crew: you at the centre, buddies on rings around you (closest ring = most shows
@@ -418,7 +438,7 @@ const bgLayer = (id, opacity = .5) =>
     `<div style="position:absolute;inset:0;background:linear-gradient(to top,rgba(0,0,0,.85),rgba(0,0,0,.2) 65%)"></div>`;
 const setBg = (stage, id, url) => {
     const el = stage.querySelector('#' + id);
-    if (el && url) el.style.backgroundImage = `url("${url.replace(/"/g, '%22')}")`;
+    if (el && url) el.style.backgroundImage = `url("${url.replace(/["\\\n\r]/g, encodeURIComponent)}")`;
 };
 
 // Preload check so a dead URL never leaves a black tile (same idea as ui.js _loadableLineupImages)
@@ -522,7 +542,12 @@ function buildSlides(d, col) {
                 };
                 if (ctx.state.guess !== undefined) { reveal(ctx.state.guess); return; }
                 stage.querySelectorAll('[data-guess]').forEach(b => {
-                    b.onclick = () => { ctx.state.guess = b.dataset.guess; reveal(ctx.state.guess); };
+                    b.onclick = () => {
+                        ctx.state.guess = b.dataset.guess;
+                        reveal(ctx.state.guess);
+                        announce(spokenText(box));
+                        document.getElementById('w-next')?.focus();   // the guess buttons have just gone
+                    };
                 });
             },
         });
@@ -572,7 +597,7 @@ function buildSlides(d, col) {
                 `<h2 class="w-in" style="--d:.1s;font-size:clamp(28px,8vw,44px);font-weight:900;line-height:1.05;letter-spacing:-.02em;margin:0 0 10px">${escapeHtml(v.name)}</h2>` +
                 sub(v.shows > 1 ? `${plural(v.shows, 'show')} here in ${d.year}.` : `${plural(v.allTime, 'visit')} since ${v.firstYear}.`, .25) +
                 `<div id="w-venue-map" class="w-in" style="--d:.35s;height:190px;border-radius:20px;overflow:hidden;background:rgba(255,255,255,.08);margin:14px 0;position:relative;isolation:isolate;pointer-events:none"></div>` +
-                `<div id="w-venue-facts" class="w-in" style="--d:.45s;display:flex;flex-wrap:wrap;gap:8px"></div>`,
+                `<div id="w-venue-facts" aria-live="polite" class="w-in" style="--d:.45s;display:flex;flex-wrap:wrap;gap:8px"></div>`,
             after: async (stage, ctx, idx) => {
                 const mapEl = stage.querySelector('#w-venue-map');
                 const factsEl = stage.querySelector('#w-venue-facts');
@@ -619,7 +644,7 @@ function buildSlides(d, col) {
             html: () => eyebrow(`${possRaw} busiest month`) + headline(`${MONTHS_FULL[d.busiestIdx]}.`) +
                 sub(`${plural(d.busiestCount, 'show')} in one month.`, .2) +
                 (d.monthArtists.some(a => imgList(a.gig).length) ? avatarRow(d.monthArtists.filter(a => imgList(a.gig).length), 'month', 48, 6) : '') +
-                `<div class="w-in" style="--d:.45s;display:flex;align-items:flex-end;gap:6px;height:110px;margin-top:10px">` +
+                `<div class="w-in" role="img" aria-label="${monthsLabel(d.months)}" style="--d:.45s;display:flex;align-items:flex-end;gap:6px;height:110px;margin-top:10px">` +
                 d.months.map((c, i) => `<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;height:100%;justify-content:flex-end">` +
                     `<div style="width:100%;height:${Math.round((c / max) * 100)}%;min-height:${c ? 4 : 0}px;background:${i === d.busiestIdx ? '#fff' : 'rgba(255,255,255,.35)'};border-radius:4px"></div>` +
                     `<span style="font-size:9px;font-weight:800;opacity:.8">${MONTHS[i][0]}</span></div>`).join('') + `</div>`,
@@ -671,7 +696,7 @@ function buildSlides(d, col) {
                 `<div class="w-in" style="--d:.2s;display:grid;grid-template-columns:repeat(${cols},1fr);gap:6px;max-width:${cols === 5 ? 330 : 300}px;margin:4px 0 14px">` +
                 covers.map(i => {
                     const u = cleanUrl(col.urls[i.photos?.[0]]);
-                    return `<div style="aspect-ratio:1;border-radius:10px;overflow:hidden;background:${escapeHtml(i.hero_color || '#1e293b')}">` +
+                    return `<div style="aspect-ratio:1;border-radius:10px;overflow:hidden;background:${safeHeroColor(i.hero_color)}">` +
                            (u ? `<img src="${escapeHtml(u)}" alt="" style="width:100%;height:100%;object-fit:cover">` : '') + `</div>`;
                 }).join('') +
                 (overflow ? `<div style="aspect-ratio:1;border-radius:10px;background:rgba(255,255,255,.18);display:flex;align-items:center;justify-content:center;font-weight:900;font-size:18px">+${overflow}</div>` : '') +
@@ -1075,11 +1100,37 @@ function injectStyles() {
     s.textContent = `
       @keyframes wFadeUp{from{opacity:0;transform:translateY(18px)}to{opacity:1;transform:none}}
       @keyframes wNudge{0%,100%{transform:translateX(0)}25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
+      #${OVERLAY_ID} .w-sr,#${OVERLAY_ID} .w-sr-btn:not(:focus){position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+      #${OVERLAY_ID} .w-sr-btn:focus{position:absolute;bottom:max(12px,env(safe-area-inset-bottom));z-index:3;background:#fff;color:#111827;border:0;border-radius:999px;padding:10px 16px;font-weight:800}
       #${OVERLAY_ID} .w-in{animation:wFadeUp .5s ease both;animation-delay:var(--d,0s)}
       #${OVERLAY_ID} .w-nudge{animation:wNudge .3s ease}
       #${OVERLAY_ID} button:focus-visible{outline:3px solid #fff;outline-offset:2px}
       @media (prefers-reduced-motion:reduce){#${OVERLAY_ID} .w-in,#${OVERLAY_ID} .w-nudge{animation:none}}`;
     document.head.appendChild(s);
+}
+
+// What a screen reader should hear for a piece of a slide: final numbers, image labels, no controls or decoration
+function spokenText(node) {
+    const read = (n) => {
+        if (n.nodeType === 3) return n.textContent;
+        if (n.nodeType !== 1 || n.hidden || n.tagName === 'BUTTON' || n.getAttribute('aria-hidden') === 'true' || n.hasAttribute('data-grid')) return '';
+        if (n.hasAttribute('data-count')) return `${n.getAttribute('data-count')} `;
+        if (n.getAttribute('role') === 'img') return `${n.getAttribute('aria-label') || ''}. `;
+        if (n.tagName === 'IMG') return n.getAttribute('alt') ? `${n.getAttribute('alt')}. ` : '';
+        const text = Array.from(n.childNodes, read).join('');
+        if (/^(P|H2|DIV|TR)$/.test(n.tagName)) return `${text}. `;
+        return /^(SPAN|TH|TD)$/.test(n.tagName) ? `${text} ` : text;
+    };
+    return read(node).replace(/\s+/g, ' ').replace(/ ([.,])/g, '$1').replace(/([.!?…:,])( ?\.)+/g, '$1').replace(/^[. ]+/, '').trim();
+}
+
+let _sayTimer = null;
+function announce(text) {
+    const live = document.getElementById('w-sr-live');
+    if (!live) return;
+    clearTimeout(_sayTimer);
+    live.textContent = '';
+    _sayTimer = setTimeout(() => { live.textContent = text; }, 150);   // rapid taps only announce the last slide
 }
 
 function renderSlide() {
@@ -1094,6 +1145,9 @@ function renderSlide() {
     overlay.querySelectorAll('.w-seg').forEach((seg, i) => { seg.style.width = i <= index ? '100%' : '0%'; });
     countUp(stage);
     slide.after?.(stage, _ctx, index);
+    overlay.querySelector('#w-prev').setAttribute('aria-disabled', String(index === 0));
+    overlay.querySelector('#w-next').setAttribute('aria-disabled', String(index === slides.length - 1));
+    announce(`Slide ${index + 1} of ${slides.length}. ${spokenText(stage)}`);
 }
 
 function go(dir) {
@@ -1101,6 +1155,7 @@ function go(dir) {
     if (dir > 0 && slide.gate && !slide.gate(_ctx)) {
         const stage = document.getElementById('w-stage');
         stage.classList.remove('w-nudge'); void stage.offsetWidth; stage.classList.add('w-nudge');
+        announce('Choose an answer before moving on.');
         return;
     }
     const next = _ctx.index + dir;
@@ -1111,6 +1166,13 @@ function go(dir) {
 
 function onKey(e) {
     if (!_ctx) return;
+    if (e.key === 'Tab' && !document.getElementById('col-collage-modal')?.offsetParent) {
+        const els = [...document.getElementById(OVERLAY_ID).querySelectorAll('button:not([hidden])')];
+        const i = els.indexOf(document.activeElement);
+        e.preventDefault();
+        els[(i + (e.shiftKey ? (i < 0 ? 0 : -1) : 1) + els.length) % els.length]?.focus();
+        return;
+    }
     if (e.key === 'Escape') closeWrapped();
     else if (e.key === 'ArrowRight') go(1);
     else if (e.key === 'ArrowLeft') go(-1);
@@ -1131,6 +1193,28 @@ export function closeWrapped() {
     else if (window.journalData) initWrappedBanner(window.journalData);
 }
 
+const SWIPE_MIN_PX = 56;
+
+// Swipe left = forward, right = back. Ignores pinches and anything starting in a scrollable grid or list.
+function addSwipe(overlay) {
+    let start = null;
+    overlay.addEventListener('touchstart', (e) => {
+        const t = e.touches[0];
+        start = e.touches.length === 1 && !e.target.closest?.('[data-grid], [data-list]')
+            ? { x: t.clientX, y: t.clientY } : null;
+    }, { passive: true });
+    overlay.addEventListener('touchcancel', () => { start = null; }, { passive: true });
+    overlay.addEventListener('touchend', (e) => {
+        const t = e.changedTouches[0];
+        if (!start || !t) return;
+        const dx = t.clientX - start.x, dy = t.clientY - start.y;
+        start = null;
+        if (Math.abs(dx) < SWIPE_MIN_PX || Math.abs(dx) <= Math.abs(dy) * 1.2) return;
+        e.preventDefault();   // stops the swipe also registering as a tap
+        go(dx < 0 ? 1 : -1);
+    }, { passive: false });
+}
+
 function mountStory(ctx, label) {
     document.getElementById(OVERLAY_ID)?.remove();
     _prevFocus = document.activeElement;
@@ -1144,10 +1228,13 @@ function mountStory(ctx, label) {
     overlay.setAttribute('aria-label', label);
     overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;color:#fff;overflow:hidden;font-family:inherit;user-select:none;-webkit-tap-highlight-color:transparent';
     overlay.innerHTML =
-        `<div style="position:absolute;top:max(12px,env(safe-area-inset-top));left:16px;right:16px;display:flex;gap:4px;z-index:2">` +
+        `<div aria-hidden="true" style="position:absolute;top:max(12px,env(safe-area-inset-top));left:16px;right:16px;display:flex;gap:4px;z-index:2">` +
         _ctx.slides.map(() => `<div style="flex:1;height:3px;background:rgba(255,255,255,.3);border-radius:2px;overflow:hidden"><div class="w-seg" style="height:100%;width:0;background:#fff;transition:width .3s"></div></div>`).join('') + `</div>` +
         `<button id="w-close" type="button" aria-label="Close Wrapped" style="position:absolute;top:calc(max(12px,env(safe-area-inset-top)) + 14px);right:12px;z-index:3;background:rgba(0,0,0,.3);color:#fff;border:0;border-radius:999px;width:36px;height:36px;font-size:18px;cursor:pointer">✕</button>` +
-        `<div id="w-stage" aria-live="polite" style="position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;padding:84px 28px 48px;max-width:560px;margin:0 auto;box-sizing:border-box"></div>`;
+        `<div id="w-stage" style="position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;padding:84px 28px 48px;max-width:560px;margin:0 auto;box-sizing:border-box"></div>` +
+        `<button id="w-prev" type="button" class="w-sr-btn" style="left:16px">Previous slide</button>` +
+        `<button id="w-next" type="button" class="w-sr-btn" style="right:16px">Next slide</button>` +
+        `<div id="w-sr-live" class="w-sr" aria-live="polite" aria-atomic="true"></div>`;
 
     // Tap zones: left 30% = back, rest = forward. Buttons handle themselves.
     overlay.addEventListener('click', (e) => {
@@ -1155,6 +1242,9 @@ function mountStory(ctx, label) {
         go(e.clientX / window.innerWidth < 0.3 ? -1 : 1);
     });
     overlay.querySelector('#w-close').addEventListener('click', closeWrapped);
+    addSwipe(overlay);
+    overlay.querySelector('#w-prev').addEventListener('click', () => go(-1));
+    overlay.querySelector('#w-next').addEventListener('click', () => go(1));
 
     document.body.appendChild(overlay);
     document.body.style.overflow = 'hidden';
@@ -1244,6 +1334,12 @@ async function bandAttendance(band) {
     }
 }
 
+// window.performanceData may have been loaded for other shows: reuse it only if it covers every show we need
+function hasPerfsFor(keys) {
+    const have = new Set((Array.isArray(window.performanceData) ? window.performanceData : []).map(p => p?.['Journal Key']));
+    return keys.every(k => have.has(k));
+}
+
 // Band image, releases, setlists and attendance, fetched together and cached per band + year.
 const _bandExtras = new Map();
 function loadBandExtras(band, year, all) {
@@ -1267,7 +1363,8 @@ function loadBandExtras(band, year, all) {
             })(),
             (async () => {
                 try {
-                    out.perfs = (Array.isArray(window.performanceData) && window.performanceData.length)
+                    if (!keys.length) return;
+                    out.perfs = hasPerfsFor(keys)
                         ? window.performanceData
                         : await loadPerformances(keys, window.allVenues || {});
                 } catch (e) { console.warn('[Wrapped] band setlists failed:', e?.message || e); }
@@ -1293,7 +1390,7 @@ function computeBandWrapped(year, all, ex = {}) {
     const venues = new Map(), cities = new Map(), countries = new Set(), months = Array(12).fill(0);
     const venueOf = new Map();   // journal key -> venue entry
     gigs.forEach(g => {
-        const m = parseInt(String(g.Date).split('/')[1], 10) - 1;
+        const m = monthIdx(g);
         if (m >= 0 && m < 12) months[m]++;
         const row = window.resolveVenue?.(g) || null;
         const k = vkey(g) || `show:${g['Journal Key']}`;
@@ -1316,7 +1413,7 @@ function computeBandWrapped(year, all, ex = {}) {
     const pins = venueList.filter(v => v.lat != null).map(v => ({ lat: v.lat, lng: v.lng, country: v.country || '__unknown__' }));
     const busiestCount = Math.max(...months, 0);
     const busiestIdx = months.indexOf(busiestCount);
-    const busiestShows = gigs.filter(g => parseInt(String(g.Date).split('/')[1], 10) - 1 === busiestIdx)
+    const busiestShows = gigs.filter(g => monthIdx(g) === busiestIdx)
         .sort((a, b) => parseDate(a.Date) - parseDate(b.Date))
         .map(g => { const v = venueOf.get(g['Journal Key']) || {}; return { date: g.Date, venue: v.name || g.OfficialVenue || g.Venue || '', city: v.city || '', country: v.country || '', lat: v.lat ?? null, lng: v.lng ?? null, fans: ex.att?.byKey?.get(g['Journal Key'])?.count ?? 0 }; });
 
@@ -1334,7 +1431,7 @@ function computeBandWrapped(year, all, ex = {}) {
     const keys = new Set(gigs.map(g => g['Journal Key']).filter(Boolean));
     const gigByKey = new Map(gigs.map(g => [g['Journal Key'], g]));
     const bandKey = normalizeArtist(band);
-    const songKey = (t) => String(t).toLowerCase().replace(/[^a-z0-9]+/g, '');   // "Aint" vs "Ain't" count as one song
+    const songKey = (t) => { const s = String(t).toLowerCase().trim(); return s.replace(/[^\p{L}\p{M}\p{N}]+/gu, '') || s; };   // "Aint" vs "Ain't" count as one song
     const allSets = [], seenShows = new Set();
     (ex.perfs || []).forEach(p => {
         const jk = p['Journal Key'];
@@ -1476,7 +1573,6 @@ function buildBandSlides(d) {
 
     // 3. The year in shows — what kinds of shows they were, and how long the sets ran
     if (d.shows >= 2) {
-        const dm = (date) => { const [dd, mm] = String(date).split('/'); return `${parseInt(dd, 10)} ${MONTHS[parseInt(mm, 10) - 1] || ''}`.trim(); };
         const KIND = { headline: ['Headline', '#ffffff'], festival: ['Festival', '#fbbf24'], media: ['TV & radio', '#f472b6'], other: ['Other', '#93c5fd'] };
         const counts = {};
         d.timeline.forEach(k => { counts[k] = (counts[k] || 0) + 1; });
@@ -1490,7 +1586,7 @@ function buildBandSlides(d) {
         }).join('');
         const mediaHtml = d.media.length
             ? `<div class="w-in" style="--d:.6s;border:1px solid rgba(255,255,255,.35);border-radius:14px;padding:10px 12px;margin-top:14px"><p style="font-size:10px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;opacity:.8;margin:0 0 4px">📺 TV &amp; radio — kept out of the song stats</p>` +
-              d.media.slice(0, 4).map(m => `<p style="font-size:12px;line-height:1.35;margin:0 0 3px"><b>${escapeHtml(m.venue)}</b> · ${escapeHtml(dm(m.date))}${m.songs.length ? ` · ${escapeHtml(m.songs.slice(0, 4).join(' · ') + (m.songs.length > 4 ? ` · +${m.songs.length - 4} more` : ''))}` : ''}</p>`).join('') + `</div>`
+              d.media.slice(0, 4).map(m => `<p style="font-size:12px;line-height:1.35;margin:0 0 3px"><b>${escapeHtml(m.venue)}</b> · ${escapeHtml(formatDayMonth(m.date))}${m.songs.length ? ` · ${escapeHtml(m.songs.slice(0, 4).join(' · ') + (m.songs.length > 4 ? ` · +${m.songs.length - 4} more` : ''))}` : ''}</p>`).join('') + `</div>`
             : '';
         slides.push({
             bg: 'linear-gradient(160deg,#064e3b,#0d9488)',
@@ -1504,7 +1600,6 @@ function buildBandSlides(d) {
     // 4+. Song reveals — one simple fact per slide
     if (d.songs && d.songs.shows >= 2) {
         const sg = d.songs, top = sg.top[0];
-        const dm = (date) => { const [dd, mm] = String(date).split('/'); return `${parseInt(dd, 10)} ${MONTHS[parseInt(mm, 10) - 1] || ''}`.trim(); };
         const meter = (n) => `<div class="w-in" style="--d:.45s;height:10px;border-radius:5px;background:rgba(255,255,255,.22);margin:18px 0 8px"><div style="height:100%;width:${Math.round(n / sg.shows * 100)}%;background:#fff;border-radius:5px"></div></div>`;
         const reveal = (bg, label, name, line, extra = '') =>
             slides.push({ bg, html: () => eyebrow(label) + headline(escapeHtml(name), .1) + sub(line, .3) + extra });
@@ -1515,7 +1610,7 @@ function buildBandSlides(d) {
         if (sg.longest) slides.push({
             bg: 'linear-gradient(160deg,#1e3a8a,#0e7490)',
             html: () => eyebrow('Longest set') + bigNum(sg.longest.n) + sub('songs.', .25) +
-                sub(`${escapeHtml(sg.longest.venue)} · ${escapeHtml(dm(sg.longest.date))}`, .35) +
+                sub(`${escapeHtml(sg.longest.venue)} · ${escapeHtml(formatDayMonth(sg.longest.date))}`, .35) +
                 (sg.median ? sub(`A typical set is ${sg.median}.`, .5) : ''),
         });
         if (sg.once.length) slides.push({
@@ -1523,7 +1618,7 @@ function buildBandSlides(d) {
             html: () => eyebrow('One-time appearances') + bigNum(sg.once.length) +
                 sub(`${sg.once.length === 1 ? 'song' : 'songs'} played just once.`, .25) +
                 `<div class="w-in" style="--d:.45s;display:flex;flex-wrap:wrap;gap:8px;margin-top:14px">` +
-                sg.once.slice(0, 10).map(o => chip(`${o.name} · ${dm(o.date)}`)).join('') +
+                sg.once.slice(0, 10).map(o => chip(`${o.name} · ${formatDayMonth(o.date)}`)).join('') +
                 (sg.once.length > 10 ? chip(`+${sg.once.length - 10} more`) : '') + `</div>`,
         });
     }
@@ -1533,9 +1628,8 @@ function buildBandSlides(d) {
         const max = Math.max(...d.months, 1);
         const mk = bandMarkers(d.busiestShows.filter(x => x.lat != null).map(x => ({ lat: x.lat, lng: x.lng, country: x.country || '__unknown__' })));
         const mUrl = mk ? `${MAP_WORKER_URL}?markers=${encodeURIComponent(mk)}&size=640x640` : '';
-        const dm = (date) => { const [dd, mm] = String(date).split('/'); return `${parseInt(dd, 10)} ${MONTHS[parseInt(mm, 10) - 1] || ''}`.trim(); };
         const showRows = d.busiestShows.slice(0, 4).map(x =>
-            `<p style="font-size:13px;font-weight:700;line-height:1.3;margin:0 0 6px">${countryToFlag(x.country) || ''} ${escapeHtml(dm(x.date))} · ${escapeHtml(x.venue)}${x.city ? `, ${escapeHtml(x.city)}` : ''}` +
+            `<p style="font-size:13px;font-weight:700;line-height:1.3;margin:0 0 6px">${countryToFlag(x.country) || ''} ${escapeHtml(formatDayMonth(x.date))} · ${escapeHtml(x.venue)}${x.city ? `, ${escapeHtml(x.city)}` : ''}` +
             `${x.fans > 0 ? ` <span style="opacity:.75">· ${plural(x.fans, 'fan')}</span>` : ''}</p>`).join('') +
             (d.busiestShows.length > 4 ? `<p style="font-size:12px;opacity:.75;margin:0">+${d.busiestShows.length - 4} more</p>` : '');
         slides.push({
@@ -1545,7 +1639,7 @@ function buildBandSlides(d) {
                 `<div class="w-in" style="--d:.3s;display:flex;gap:12px;align-items:flex-start;margin:12px 0">` +
                 (mUrl ? `<div style="flex:0 0 108px;width:108px;height:108px;border-radius:16px;overflow:hidden;background:rgba(255,255,255,.1)"><img data-month-map src="${escapeHtml(mUrl)}" alt="" style="width:100%;height:100%;object-fit:cover;display:block"></div>` : '') +
                 `<div style="flex:1;min-width:0">${showRows}</div></div>` +
-                `<div class="w-in" style="--d:.45s;display:flex;align-items:flex-end;gap:6px;height:90px">` +
+                `<div class="w-in" role="img" aria-label="${monthsLabel(d.months)}" style="--d:.45s;display:flex;align-items:flex-end;gap:6px;height:90px">` +
                 d.months.map((c, i) => `<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;height:100%;justify-content:flex-end">` +
                     `<div style="width:100%;height:${Math.round((c / max) * 100)}%;min-height:${c ? 4 : 0}px;background:${i === d.busiestIdx ? '#fff' : 'rgba(255,255,255,.35)'};border-radius:4px"></div>` +
                     `<span style="font-size:9px;font-weight:800;opacity:.8">${MONTHS[i][0]}</span></div>`).join('') + `</div>`,
@@ -1566,7 +1660,7 @@ function buildBandSlides(d) {
         ].join('');
         const row = f.buddies.length
             ? sub('Your buddies were there too.', .5) +
-              `<div class="w-in" style="--d:.6s;display:flex;align-items:center;margin:6px 0 10px">` +
+              `<div class="w-in" role="img" aria-label="${escapeHtml(f.buddies.map(b => b.name).join(', '))}" style="--d:.6s;display:flex;align-items:center;margin:6px 0 10px">` +
               f.buddies.slice(0, 8).map((b, i) => `<span title="${escapeHtml(b.name)}" style="margin-left:${i ? -10 : 0}px">${buddyAvatar(b, '44px', '16px')}</span>`).join('') +
               (f.buddies.length > 8 ? `<span style="margin-left:8px;font-size:13px;font-weight:800">+${f.buddies.length - 8}</span>` : '') + `</div>`
             : '';
@@ -1726,7 +1820,7 @@ export function initWrappedBanner(all) {
 // Entry point for wrapped.html?t=<guid>. Reads one saved snapshot via get_wrapped_share (public, token-gated).
 function sharedMessage(text, replay) {
     let el = document.getElementById('w-msg');
-    if (!el) { el = document.createElement('div'); el.id = 'w-msg'; document.body.appendChild(el); }
+    if (!el) { el = document.createElement('div'); el.id = 'w-msg'; el.setAttribute('role', 'status'); document.body.appendChild(el); }
     el.textContent = text;
     if (replay) {
         const b = document.createElement('div');
