@@ -141,7 +141,7 @@ export function bandFromSnapshot(raw) {
         releases: list(p.releases, 60, release),   // the slide counts these, so don't cut a busy year short
         milestones: list(p.milestones, 3, release),
         image: url(p.image),
-        sets: list(p.sets, 200, (o) => { const e = obj(o); const sl = e ? songList(e.songs) : []; return sl.length ? { date: date(e.date), venue: str(e.venue), songs: sl } : null; }),
+        sets: list(p.sets, 200, (o) => { const e = obj(o); const sl = e ? songList(e.songs) : []; return sl.length ? { date: date(e.date), venue: str(e.venue), city: str(e.city, 120), songs: sl } : null; }),
         prevSets: list(p.prevSets, 200, (o) => { const e = obj(o); const sl = e ? songList(e.songs) : []; return sl.length ? { date: date(e.date), songs: sl } : null; }),
         upcoming: null,
     };

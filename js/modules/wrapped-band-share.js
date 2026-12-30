@@ -1,10 +1,10 @@
 // Band Wrapped extras: stat slides, public snapshot, and year-over-year comparisons.
 import { escapeHtml } from './utils.js';
+import { setlistGridSlide } from './wrapped-setlist-grid.js';
 
 // Same rule as computeBandWrapped's songKey: letters and digits in any script ("Aint" = "Ain't").
 // (An ASCII-only key turned non-Latin titles into '' and dropped them from the song slides.)
 const key = (t) => { const s = String(t ?? '').toLowerCase().trim(); return s.replace(/[^\p{L}\p{M}\p{N}]+/gu, '') || s; };
-const escapeAttr = (v) => escapeHtml(String(v ?? '')).replace(/'/g, '&#39;');
 
 const BAND_SNAP_MAX_BYTES = 250000;
 
@@ -33,32 +33,7 @@ export function deepSlides(d, { eyebrow, headline, sub, chip }) {
     const rows = [...songs.values()].sort((a, b) => b.at.size - a.at.size || a.name.localeCompare(b.name));
     // white = staple (75%+ of shows), amber = rotation, pink = rarity (under 25%)
     const colour = (r) => r.at.size >= sets.length * .75 ? '#fff' : r.at.size >= sets.length * .25 ? '#fbbf24' : '#f472b6';
-    const legend = 'White: 75% of shows or more. Amber: in rotation. Pink: under 25%.';
-
-    const matrix = {
-        bg: '#0b1f4d',
-        html: () => eyebrow('Every song, every show') + headline(`${rows.length} songs.`) + sub(legend, .1) +
-            `<p data-read aria-live="polite" style="font-size:13px;font-weight:800;min-height:34px;margin:8px 0">Scroll, then tap any square.</p>` +
-            `<div data-grid style="width:100%;max-height:48vh;overflow:auto;overscroll-behavior:contain">` +
-            rows.map((r, y) => `<div style="display:flex;gap:2px;margin-bottom:2px;width:max-content">` +
-                `<span title="${escapeAttr(`${r.name} (${r.at.size})`)}" style="position:sticky;left:0;background:#0b1f4d;width:132px;flex:none;font-size:11px;line-height:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(r.name)} <b>${r.at.size}</b></span>` +
-                sets.map((s, x) => `<i data-c="${y},${x}" style="width:14px;height:14px;flex:none;border-radius:3px;background:${r.at.has(x) ? colour(r) : 'rgba(255,255,255,.1)'}"></i>`).join('') +
-                `</div>`).join('') + `</div>`,
-        after: (stage) => {
-            stage.querySelector('[data-grid]')?.addEventListener('click', (e) => {
-                e.stopPropagation();   // don't advance the story
-                const cell = e.target.closest?.('[data-c]');
-                const c = cell?.dataset.c;
-                if (!c) return;
-                const [y, x] = c.split(',').map(Number), r = rows[y], s = sets[x];
-                if (!r || !s) return;
-                const readEl = stage.querySelector('[data-read]');
-                if (readEl) {
-                    readEl.textContent = `${r.name}: ${r.at.has(x) ? 'played' : 'not played'} at ${s.venue}, ${s.date}`;
-                }
-            });
-        },
-    };
+    const matrix = setlistGridSlide(d, { eyebrow, headline, sub });   // the "Every song, every show" grid
 
     // (Setlist DNA was cut to keep the story short: the matrix and the song web say the same thing)
     const out = [matrix];

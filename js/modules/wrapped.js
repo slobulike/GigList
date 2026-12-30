@@ -1666,7 +1666,7 @@ function computeBandWrapped(year, all, ex = {}) {
         songs, lenByKind, timeline, media, fans, you, releases, milestones, upcoming,
         image: ex.image || imgList(gigs[0])[0] || '',
         prevSets: setsFor(ex.perfs, prev.filter(g => kindOf(g) !== 'media'), a => normalizeArtist(a) === bandKey),
-        sets: sets.map(st => ({ date: st.gig.Date, venue: st.gig.OfficialVenue || st.gig.Venue || '', songs: st.songs })),
+        sets: sets.map(st => ({ date: st.gig.Date, venue: st.gig.OfficialVenue || st.gig.Venue || '', city: venueOf.get(st.gig['Journal Key'])?.city || '', songs: st.songs })),
     };
 }
 

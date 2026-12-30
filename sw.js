@@ -2,7 +2,7 @@
 // Gig List — Service Worker
 // ─────────────────────────────────────────────────────────────────────────────
 
-const CACHE_NAME = 'gig-list-v23';
+const CACHE_NAME = 'gig-list-v24';
 const APP_BASE   = '/GigList/';
 const APP_ROOT   = APP_BASE + 'vault.html';
 
@@ -76,6 +76,8 @@ const ASSETS = [
   './js/modules/wrapped-card.js',
   './js/modules/wrapped-band-share.js',
   './js/modules/wrapped-snapshot.js',
+  './js/modules/wrapped-setlist-grid.js',
+  './js/modules/setlist-phases.js',
   './manifest.json',
   './data/users.csv',
   './data/venues.csv',
