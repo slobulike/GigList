@@ -88,6 +88,7 @@ export function personalFromSnapshot(raw) {
 const KINDS = ['headline', 'festival', 'media', 'other'];
 const songList = (v) => list(v, 80, (s) => str(s, 200).trim());
 const named = (v) => { const o = obj(v), name = o && str(o.name); return name ? { name, n: int(o.n) } : null; };
+const bookend = (v) => { const o = obj(v), name = o && str(o.name); return name ? { name, n: int(o.n), date: date(o.date), venue: str(o.venue) } : null; };
 const release = (v) => { const o = obj(v), title = o && str(o.title); return title ? { title, year: int(o.year, 0, YEAR_MAX), cover: url(o.cover), age: int(o.age, 0, 500) } : null; };
 
 export function bandFromSnapshot(raw) {
@@ -97,10 +98,13 @@ export function bandFromSnapshot(raw) {
     const s = obj(p.songs);
     const longest = obj(s?.longest);
     const songs = s ? {
-        shows: int(s.shows), distinct: int(s.distinct), median: int(s.median),
+        shows: int(s.shows), distinct: int(s.distinct), median: int(s.median), topTied: int(s.topTied),
         top: list(s.top, 5, named),
         once: list(s.once, 200, (o) => { const e = obj(o), name = e && str(e.name); return name ? { name, date: date(e.date), venue: str(e.venue), n: int(e.n), short: e.short === true } : null; }),
         opener: named(s.opener), closer: named(s.closer),
+        openerCount: int(s.openerCount), closerCount: int(s.closerCount),
+        otherOpenerCount: int(s.otherOpenerCount), otherCloserCount: int(s.otherCloserCount),
+        otherOpeners: list(s.otherOpeners, 12, bookend), otherClosers: list(s.otherClosers, 12, bookend),
         longest: longest ? { n: int(longest.n), date: date(longest.date), venue: str(longest.venue) } : null,
     } : null;
     if (songs && !songs.top.length) songs.shows = 0;   // the song slides all start from the top song
@@ -134,7 +138,7 @@ export function bandFromSnapshot(raw) {
         timeline: list(p.timeline, 500, (k) => (KINDS.includes(k) ? k : 'other')),
         media: list(p.media, 12, (o) => { const e = obj(o); return e ? { date: date(e.date), venue: str(e.venue) || 'TV / radio', songs: songList(e.songs) } : null; }),
         fans,
-        releases: list(p.releases, 12, release),
+        releases: list(p.releases, 60, release),   // the slide counts these, so don't cut a busy year short
         milestones: list(p.milestones, 3, release),
         image: url(p.image),
         sets: list(p.sets, 200, (o) => { const e = obj(o); const sl = e ? songList(e.songs) : []; return sl.length ? { date: date(e.date), venue: str(e.venue), songs: sl } : null; }),

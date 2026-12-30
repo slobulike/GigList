@@ -1,8 +1,8 @@
 /**
  * GigList Core Engine
- * v10.6.11 — 2026-12-28
+ * v10.6.15 — 2026-12-31
  * ------------------------------------------------------------------
- * ✅ Band mode wrapped - song web, two quiz questions, shared links re-validated, non-Latin song fix; "Songs swapped per show"; story cut to ~14 slides, "Your band year" slide, 3 shows + 3 setlists to unlock, completion tracking
+ * ✅ Band mode wrapped - Added "Not always the same" slide to show rare closers
  * ------------------------------------------------------------------
  */
 
@@ -46,7 +46,7 @@ import { syncPushSubscription, initPushUI } from './modules/push.js';
 // Expose on window so profile.js can call it without a direct import
 window.checkNudgeTrigger = checkNudgeTrigger;
 
-const APP_VERSION = "10.6.11";
+const APP_VERSION = "10.6.14";
 
 // Columns of profiles that the app is allowed to read (see the column grants
 // in Supabase). home_lat / home_lng / home_label are deliberately excluded:
@@ -1107,7 +1107,7 @@ window.applyChartFilter = (type, value) => {
 
     if (type === 'month') {
         const monthPrefixes = ['/01/','/02/','/03/','/04/','/05/','/06/','/07/','/08/','/09/','/10/','/11/','/12/'];
-        if (searchInput) searchInput.value = `${monthPrefixes[value.month]}${value.year}`;
+        if (searchInput) searchInput.value = `monthPrefixes[value.month]{value.year}`;
     } else {
         if (searchInput) searchInput.value = value;
     }
@@ -1454,10 +1454,10 @@ async function _uploadCroppedScrapbookPhoto(file, journalKey, formattedDate, cle
     const folder = isBandMode
         ? (window.currentArtist || 'band').toLowerCase().replace(/[^a-z0-9]/g, '-')
         : userId;
-    const storagePath   = `${folder}/${formattedDate}-${cleanVenue}.jpg`;
+    const storagePath   = `folder/{formattedDate}-${cleanVenue}.jpg`;
     // Uncropped source lives in a subfolder so folder listings / the modal's
     // filename search never mistake it for the displayed photo.
-    const originalPath  = `${folder}/originals/${formattedDate}-${cleanVenue}.jpg`;
+    const originalPath  = `folder/originals/{formattedDate}-${cleanVenue}.jpg`;
 
     const btn = document.getElementById('h-camera-btn');
     const originalHTML = btn?.innerHTML;
@@ -1583,7 +1583,7 @@ window.shareGig = async (gig) => {
 
     await shareShow({
         title: `${bandName} at ${venueName}`,
-        text:  `${bandName} at ${venueName}${dateText} — check it out on Gig List`,
+        text:  `${bandName} at venueName{dateText} — check it out on Gig List`,
         url:   buildShareUrl(safeKey, showSlug(bandName, venueName)),
     }, () => window.showToast("Link copied to clipboard!", "success"));
 };

@@ -77,10 +77,12 @@ export function deepSlides(d, { eyebrow, headline, sub, chip }) {
 }
 
 // ─── Song web ────────────────────────────────────────────────────────────────
-// The band at the centre, the year's most-played songs around it (staples on the inner ring, node size =
+// The band at the centre, the year's most-played songs around it (the top few on the inner ring, node size =
 // shows played), a faint spoke to each, and a brighter line between two songs that were played back to
-// back at two or more shows. Tap a song to read its numbers. Same geometry as wrapped.js buddyNetwork.
-const WEB_MAX = 12;
+// back at two or more shows. Tap a song to read its numbers. Names sit on the side away from the centre,
+// so no circle covers them.
+const WEB_MAX = 10;
+const LABEL_W = 27;   // a name's width, as % of the web: just under the gap between two inner songs
 function songWeb(d, sets, rows, pairs, colour, { eyebrow, headline, sub }) {
     const nodes = rows.slice(0, WEB_MAX);
     const n = nodes.length;
@@ -107,12 +109,12 @@ function songWeb(d, sets, rows, pairs, colour, { eyebrow, headline, sub }) {
     const maxP = Math.max(...plays), minP = Math.min(...plays);
     const dia = (r) => 8 + (maxP === minP ? 3 : 6 * (r.at.size - minP) / (maxP - minP));
     const staples = nodes.filter(r => colour(r) === '#fff').length;
-    const inner = n <= 6 ? 0 : Math.min(6, Math.max(3, staples));
+    const inner = n <= 6 ? 0 : Math.min(4, Math.max(3, staples));   // more than 4 and the names run into each other
     const pos = nodes.map((r, i) => {
         let rad, at, cnt, off = 0;
         if (!inner)         { rad = 33; at = i;         cnt = n; }
-        else if (i < inner) { rad = 21; at = i;         cnt = inner; }
-        else                { rad = 38; at = i - inner; cnt = n - inner; off = Math.PI / cnt; }
+        else if (i < inner) { rad = 20; at = i;         cnt = inner; off = Math.PI / cnt; }
+        else                { rad = 40; at = i - inner; cnt = n - inner; off = cnt % 2 ? 0 : Math.PI / cnt; }
         const a = -Math.PI / 2 + off + (at / cnt) * Math.PI * 2;
         return { r, x: 50 + rad * Math.cos(a), y: 50 + rad * Math.sin(a), d: dia(r) };
     });
@@ -127,7 +129,7 @@ function songWeb(d, sets, rows, pairs, colour, { eyebrow, headline, sub }) {
         `<button type="button" data-song="${i}" aria-label="${escapeHtml(`${p.r.name}, ${p.r.at.size} of ${total} shows`)}" class="w-in" ` +
         `style="--d:${(.25 + i * .05).toFixed(2)}s;position:absolute;left:${f1(p.x - p.d / 2)}%;top:${f1(p.y - p.d / 2)}%;width:${f1(p.d)}%;aspect-ratio:1;padding:0;border:0;background:none;cursor:pointer;color:inherit">` +
         `<span style="display:flex;width:100%;height:100%;border-radius:50%;align-items:center;justify-content:center;background:${colour(p.r)};color:#3b0764;font-weight:900;font-size:clamp(9px,2.8vw,14px);box-shadow:0 0 0 2px rgba(0,0,0,.25)">${p.r.at.size}</span>` +
-        `<span aria-hidden="true" style="position:absolute;top:100%;left:-70%;width:240%;margin-top:2px;text-align:center;font-size:9px;font-weight:800;line-height:1.1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 1px 3px rgba(0,0,0,.6)">${escapeHtml(short(p.r.name))}</span></button>`;
+        `<span aria-hidden="true" style="position:absolute;${p.y < 50 ? 'bottom' : 'top'}:100%;left:${f1(50 - LABEL_W / p.d * 50)}%;width:${f1(LABEL_W / p.d * 100)}%;margin:2px 0;text-align:center;font-size:9px;font-weight:800;line-height:1.1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 1px 3px rgba(0,0,0,.6)">${escapeHtml(short(p.r.name))}</span></button>`;
     const img = typeof d.image === 'string' && /^https?:\/\//i.test(d.image) ? d.image : '';
     const centre = `<div class="w-in" style="--d:.1s;position:absolute;left:42%;top:42%;width:16%;aspect-ratio:1;border-radius:50%;overflow:hidden;border:2px solid #fff;box-sizing:border-box;background:#fff;color:#3b0764;display:flex;align-items:center;justify-content:center;font-weight:900;font-size:clamp(14px,4vw,22px)">` +
         (img ? `<img src="${escapeHtml(img)}" alt="" style="width:100%;height:100%;object-fit:cover">` : escapeHtml(String(d.band || '?').charAt(0).toUpperCase())) + `</div>`;
@@ -257,14 +259,17 @@ export function yearSlides(d, { eyebrow, headline, sub, chip }) {
     const movers = [...now.songs].filter(([k]) => then.songs.has(k))
         .map(([k, v]) => ({ name: v.name, a: then.songs.get(k).pct, b: v.pct }))
         .filter(m => m.a !== m.b).sort((x, z) => Math.abs(z.b - z.a) - Math.abs(x.b - x.a)).slice(0, 4);
-    const row = (label, a, b) => `<tr><th style="text-align:left;padding:8px 0;font-size:13px">${escapeHtml(label)}</th><td style="font-size:18px;opacity:.7">${escapeHtml(a)}</td><td style="font-size:26px;font-weight:900">${escapeHtml(b)}</td></tr>`;
+    // The bigger number in each row is the bold one (both on a tie): "bigger", not "better" — none of
+    // these has a right answer, but which year was bigger is what the eye looks for first.
+    const cell = (v, big, unit) => `<td style="font-size:${big ? 26 : 18}px;font-weight:${big ? 900 : 600};opacity:${big ? 1 : .65}">${escapeHtml(`${v}${unit}`)}</td>`;
+    const row = (label, a, b, unit = '') => `<tr><th style="text-align:left;padding:8px 0;font-size:13px">${escapeHtml(label)}</th>${cell(a, a >= b, unit)}${cell(b, b >= a, unit)}</tr>`;
     const dot = (at, fill) => `<i style="position:absolute;left:${at}%;top:2px;width:12px;height:12px;margin-left:-6px;box-sizing:border-box;border-radius:50%;border:2px solid #fff;background:${fill}"></i>`;
     out.push({
         bg: '#312e81',
         html: () => eyebrow('How much it changed') + headline('The two years.') +
             `<table class="w-in" style="--d:.15s;width:100%;text-align:right;margin-top:4px"><tr><td></td><th>${p}</th><th>${y}</th></tr>` +
             row('Shows with setlists', then.shows, now.shows) + row('Different songs', then.songs.size, now.songs.size) +
-            row('Typical set length', then.median, now.median) + row('Songs swapped per show', `${then.change}%`, `${now.change}%`) + `</table>` +
+            row('Typical set length', then.median, now.median) + row('Songs swapped per show', then.change, now.change, '%') + `</table>` +
             (movers.length
                 ? `<div class="w-in" style="--d:.4s;width:100%;margin-top:14px"><p style="font-size:11px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;opacity:.75;margin:0 0 2px">Biggest movers · share of shows</p>` +
                   `<p style="font-size:11px;opacity:.7;margin:0 0 4px">Hollow dot: ${p}. Solid dot: ${y}.</p>` +

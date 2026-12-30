@@ -1,7 +1,7 @@
 /**
  * GigList - Data Module
  */
-import { parseDate, isFestivalRow, getOwnFestivalLineup, normalizeArtist, scopeFestivalPerformances, parseActList } from './utils.js';
+import { parseDate, isFestivalRow, getOwnFestivalLineup, normalizeArtist, scopeFestivalPerformances } from './utils.js';
 import { supabase } from './supabase.js';
 import { loadArtistImages, artistImageCandidates } from './artist-images.js';
 import { cacheGet, cachePut, cacheDelete, CACHE_VERSION } from './app-cache.js';
@@ -14,10 +14,10 @@ export const deriveType = (gig) => {
 
     const venueLower = (gig.OfficialVenue || "").toLowerCase();
 
-    const tvKeywords = ['jimmy', 'top of the pops', 'snl', 'letterman', 'tonight show', 'tiringo', 'mtv', 'today show', 'apple'];
+    const tvKeywords = ['jimmy', 'top of the pops', 'snl', 'letterman', 'tonight show', 'tiringo', 'mtv'];
     if (tvKeywords.some(key => venueLower.includes(key))) return "TV";
 
-    const festKeywords = ['fest', 'park', 'field', 'weekend', 'glastonbury', 'reading', 'leeds', 'slam dunk'];
+    const festKeywords = ['fest', 'park', 'field', 'weekend', 'glastonbury', 'reading', 'leeds'];
     if (festKeywords.some(key => venueLower.includes(key))) return "Festival";
 
     return "Headline";
@@ -156,47 +156,6 @@ let _artistLookup = {};
  * re-render needed; anything drawn after it resolves uses the full set.
  * Non-fatal: on failure rows simply keep their first-paint ArtistImages.
  */
-// Lookup keyed by normalised name, so a lineup act typed "weezer" still finds "Weezer".
-// Cached per lookup object (a new one is built on every load).
-const _normLookups = new WeakMap();
-const _lookupByNorm = (lookup) => {
-    let m = _normLookups.get(lookup);
-    if (!m) {
-        m = new Map(Object.entries(lookup).map(([n, a]) => [normalizeArtist(n), a]));
-        _normLookups.set(lookup, m);
-    }
-    return m;
-};
-
-/**
- * One image per act on a festival's own lineup: [{ name, url }], in lineup
- * order. Acts with no artist row or no image are left out. First paint uses
- * each artist's current image; `stable: true` (after hydrateArtistImages has
- * loaded the full image sets) uses the same per-seed pick as ArtistImages, so
- * a festival always shows the same photos.
- */
-const buildLineupImages = (row, lookup, { stable = false } = {}) => {
-    const isFest = row.festival || String(row['Festival?'] || '').toUpperCase() === 'Y';
-    const text = row.festival_lineups || row['Festival Lineups'] || '';
-    if (!isFest || !text || !lookup) return [];
-    const byNorm = _lookupByNorm(lookup);
-    const seen = new Set();
-    const out = [];
-    for (const name of parseActList(text, { splitCommas: false })) {
-        const key = normalizeArtist(name);
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
-        const a = lookup[name] || byNorm.get(key);
-        if (!a) continue;
-        const seed = `${row.journal_key || row['Journal Key'] || ''}|${key}`;
-        const url = stable
-            ? (artistImageCandidates(a, { strategy: 'stable', seed })[0] || a.spotify_image_url)
-            : a.spotify_image_url;
-        if (url) out.push({ name, url });
-    }
-    return out;
-};
-
 export const hydrateArtistImages = async (rows) => {
     const lookup = _artistLookup;
     const ids = Object.values(lookup).map(a => a.id).filter(Boolean);
@@ -215,7 +174,6 @@ export const hydrateArtistImages = async (rows) => {
                 seed: row.journal_key || row['Journal Key'],
             });
         }
-        if (isFestivalRow(row)) row.LineupImages = buildLineupImages(row, lookup, { stable: true });
     });
 };
 
@@ -282,12 +240,7 @@ const fetchRawAppData = async (user, { skipPerformances = false } = {}) => {
     };
 
     // Artist lookup (spotify IDs for deep links + current artist image)
-    // Headline names plus every act on a festival's own lineup, so lineup photos
-    // can be shown for festivals (the festival's own name has no artist image).
-    const lineupActNames = journalData
-        .filter(r => r.festival && r.festival_lineups)
-        .flatMap(r => parseActList(r.festival_lineups, { splitCommas: false }));
-    const journalBands = [...new Set([...journalData.map(r => r.band), ...lineupActNames].filter(Boolean))];
+    const journalBands = [...new Set(journalData.map(r => r.band).filter(Boolean))];
 
     async function fetchArtistLookup() {
         const lookup = {};
@@ -434,6 +387,9 @@ const buildAppData = (user, raw) => {
         OfficialVenue:      row.official_venue   || row.OfficialVenue    || '',
         'Journal Key':      row.journal_key      || row['Journal Key']   || '',
         'Festival?':        row.festival ? 'Y' : 'N',
+        // Explicit show type set by hand ('TV / radio', 'Headline', 'Support', …). deriveType()
+        // prefers it over its venue-name keyword guess. Not `type` — that's already past/future.
+        Type:               row.show_type        || row.Type             || '',
         'Festival Lineups': row.festival_lineups || row['Festival Lineups'] || '',
         'Notable Support':  row.notable_support  || row['Notable Support']  || '',
         'Went With':        row.went_with        || row['Went With']     || '',
@@ -453,8 +409,6 @@ const buildAppData = (user, raw) => {
         ArtistImages:       artistLookup[row.band]
             ? artistImageCandidates(artistLookup[row.band], { strategy: 'stable', seed: row.journal_key || row['Journal Key'] })
             : [],
-        // Festival only: [{ name, url }] — one photo per lineup act (see buildLineupImages)
-        LineupImages:       buildLineupImages(row, artistLookup),
         // Structured companion tags for this row, if any — see
         // getCompanionsForGig below for how this merges with the legacy
         // free-text 'Went With' field. null (not []) when there's no
@@ -525,17 +479,8 @@ const bandDataKey = (k) => `banddata:${k}`;
 const isBandCacheable = (user, skipPerformances) =>
     user?.Type === 'Band' && !!skipPerformances && !!bandKey(user.UserName);
 
-// Index updates are read-modify-write, and a band page calls rememberBand twice
-// (row + data) without waiting, so they run one at a time on this chain.
-let _bandIndexChain = Promise.resolve();
-
 /** Marks a band as most-recently used and evicts the oldest beyond the cap. Best effort. */
-function rememberBand(k) {
-    _bandIndexChain = _bandIndexChain.then(() => _rememberBand(k));
-    return _bandIndexChain;
-}
-
-async function _rememberBand(k) {
+async function rememberBand(k) {
     try {
         const idx = ((await cacheGet(BAND_INDEX_KEY)) || []).filter(x => x !== k);
         idx.push(k);
@@ -682,8 +627,6 @@ export const cacheStartProfile = (userId, profile, home) =>
 export const refreshAppCache = async (user) => {
     if (!isCacheable(user, true)) return;
     try {
-        // Edits can change performances too (setlist sync, editor saves): drop the cached copy
-        await dropPerfCache(user);
         const raw = await fetchRawAppData(user, { skipPerformances: true });
         await cachePut(dataCacheKey(user.id), { v: CACHE_VERSION, savedAt: Date.now(), raw });
     } catch (e) {
@@ -701,72 +644,23 @@ export const refreshAppCache = async (user) => {
  * @param {object}   venueLookup  - window.allVenues — used to enrich City/Country on each row
  * @returns {Promise<object[]>}   - Normalised, enriched performance rows
  */
-// Performances are fetched on every app open otherwise (4+ parallel queries for a
-// 300-show journal) and they rarely change, so personal-mode loads keep the raw rows
-// in IndexedDB, keyed per user. A cached copy is trusted for PERF_CACHE_TTL_MS; within
-// that window only journal_keys we haven't seen are fetched. Anything that edits
-// journals/performances clears it (see refreshAppCache), and `refresh: true` bypasses it.
-const PERF_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
-export const perfCacheKey = (user) =>
-    user?.Type === 'Personal' && user.id ? `perf:${user.id}` : null;
-
-/** Forget the cached performances for this user (best effort, never throws). */
-export const dropPerfCache = async (user) => {
-    const pk = perfCacheKey(user);
-    if (pk) await cacheDelete(pk);
-};
-
-export const loadPerformances = async (journalKeys, venueLookup = {}, { cacheKey = null, refresh = false } = {}) => {
+export const loadPerformances = async (journalKeys, venueLookup = {}) => {
     if (!journalKeys.length) return [];
-    const keys = [...new Set(journalKeys)];
 
-    // Cached raw rows, grouped by journal_key (an empty array means "checked, none exist")
-    let byKey = {};
-    let savedAt = 0;
-    let usable = false;
-    if (cacheKey && !refresh) {
-        try {
-            const c = await cacheGet(cacheKey);
-            if (c?.v === CACHE_VERSION && c.byKey && Date.now() - (c.savedAt || 0) < PERF_CACHE_TTL_MS) {
-                byKey = c.byKey;
-                savedAt = c.savedAt;
-                usable = true;
-            }
-        } catch { /* fall through to the network */ }
+    const CHUNK_SIZE = 100;
+    const chunks = [];
+    for (let i = 0; i < journalKeys.length; i += CHUNK_SIZE) {
+        chunks.push(journalKeys.slice(i, i + CHUNK_SIZE));
     }
 
-    const toFetch = usable ? keys.filter(k => !(k in byKey)) : keys;
+    const results = await Promise.all(
+        chunks.map(chunk => supabase.from('performances').select('*').in('journal_key', chunk))
+    );
 
-    if (toFetch.length) {
-        const CHUNK_SIZE = 100;
-        const chunks = [];
-        for (let i = 0; i < toFetch.length; i += CHUNK_SIZE) {
-            chunks.push(toFetch.slice(i, i + CHUNK_SIZE));
-        }
+    const errors = results.filter(r => r.error);
+    if (errors.length) throw new Error(`Failed to load performances: ${errors[0].error.message}`);
 
-        const results = await Promise.all(
-            chunks.map(chunk => supabase.from('performances').select('*').in('journal_key', chunk))
-        );
-
-        const errors = results.filter(r => r.error);
-        if (errors.length) throw new Error(`Failed to load performances: ${errors[0].error.message}`);
-
-        toFetch.forEach(k => { byKey[k] = []; });
-        results.flatMap(r => r.data || []).forEach(p => {
-            (byKey[p.journal_key] = byKey[p.journal_key] || []).push(p);
-        });
-    }
-
-    // Keep only the keys in use, so the cache can't grow beyond the journal itself
-    const wanted = {};
-    keys.forEach(k => { if (byKey[k]) wanted[k] = byKey[k]; });
-    if (cacheKey && (toFetch.length || !usable)) {
-        // A top-up keeps the original savedAt, so the TTL measures the age of the last full fetch
-        Promise.resolve(cachePut(cacheKey, { v: CACHE_VERSION, savedAt: usable ? savedAt : Date.now(), byKey: wanted }))
-            .catch(() => {});
-    }
-
-    let rows = keys.flatMap(k => wanted[k] || []);
+    let rows = results.flatMap(r => r.data || []);
 
     // Normalise snake_case → app-expected casing (mirrors loadAppData)
     rows = rows.map(p => ({

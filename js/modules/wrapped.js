@@ -18,6 +18,7 @@ import { supabase } from './supabase.js';
 import { getCompanionsForGig, loadPerformances, deriveType } from './data.js';
 import { deepSlides, bandPayload, setsFor, yearSlides } from './wrapped-band-share.js';
 import { personalFromSnapshot, bandFromSnapshot } from './wrapped-snapshot.js';
+import { SHARE_BASE } from './share-link.js';
 
 const MIN_SHOWS  = 5;                 // shows needed in the year to unlock Wrapped
 const MIN_FIRST_TIMERS_SLIDE = 3;     // "fresh faces" slide needs at least this many
@@ -819,8 +820,9 @@ const loadCardImg = (url) => new Promise((res) => {
     if (!url) return res(null);
     const im = new Image();
     im.crossOrigin = 'anonymous';
-    im.onload = () => res(im);
-    im.onerror = () => res(null);
+    const t = setTimeout(() => res(null), 6000);   // a stalled image must not leave the Share button doing nothing
+    im.onload = () => { clearTimeout(t); res(im); };
+    im.onerror = () => { clearTimeout(t); res(null); };
     im.src = url;
 });
 
@@ -918,6 +920,7 @@ function prepareCard(key, spec) {
     if (_cardCache.has(key)) return _cardCache.get(key);
     const p = renderRecapCard(spec, true).catch(() => renderRecapCard(spec, false)).catch((e) => {
         console.warn('[Wrapped] card render failed:', e?.message || e);
+        _cardCache.delete(key);   // so "try again" does try again
         return null;
     });
     _cardCache.set(key, p);
@@ -942,7 +945,7 @@ async function shareCard(cardPromise, { title, text, filename }) {
 
 // ─── PUBLISH (admin) + SHARED VIEWER ─────────────────────────────────────────
 // Admin taps "Publish to Wrapped page" → save_wrapped_share(year, payload) upserts this year's snapshot and returns the
-// guid → the link is wrapped.html?t=<guid>, which calls openSharedWrapped() → get_wrapped_share (no journal reads).
+// guid → the link is <share Worker>/w/<guid> → wrapped.html?t=<guid>, which calls openSharedWrapped() → get_wrapped_share (no journal reads).
 // One live link per user per year (re-publishing updates it); revoke_wrapped_share(year) takes it down.
 // The server enforces profiles.is_admin; the client check only decides whether the button is shown.
 let _adminP = null;
@@ -1049,7 +1052,8 @@ async function publishToWrappedPage(build, btn, onRevoked, band) {
         const { year, payload } = await build();
         const { data: token, error } = await supabase.rpc(band ? 'save_wrapped_band_share' : 'save_wrapped_share', { ...(band && { p_band: band }), p_year: year, p_payload: payload });
         if (error || !token) throw error || new Error('no token returned');
-        const url = new URL(`wrapped.html?t=${token}`, document.baseURI).href;
+        // Via the share Worker, which gives chat apps a preview of this story and sends people on to wrapped.html
+        const url = SHARE_BASE ? `${SHARE_BASE}/w/${token}` : new URL(`wrapped.html?t=${token}`, document.baseURI).href;
         window.showToast?.((await tryCopy(url)) ? 'Published — link copied' : 'Published — tap Copy link', 'success');
         if (btn) {
             btn.disabled = false; btn.textContent = 'Copy link';
@@ -1076,12 +1080,16 @@ async function publishToWrappedPage(build, btn, onRevoked, band) {
 }
 const pillGhost = (label, attrs = '') => `<button type="button" ${attrs} style="background:transparent;color:#fff;border:2px solid rgba(255,255,255,.8);border-radius:999px;padding:12px 24px;font-size:14px;font-weight:900;letter-spacing:.04em;text-transform:uppercase;cursor:pointer;margin:6px 8px 0 0">${label}</button>`;
 
+// How many songs share the top play count. Common: a band's staples are often all played at every show.
+// topTied counts the whole year; older shared links don't have it, so fall back to the top five we do have.
+const tiedAtTop = (sg) => Math.max(Number(sg.topTied) || 0, sg.top.filter(s => s.n === sg.top[0].n).length);
+
 function bandCardSpec(d) {
     const lines = [];
     if (d.busiestCount > 0) lines.push(`Busiest month: ${MONTHS_FULL[d.busiestIdx]} · ${plural(d.busiestCount, 'show')}`);
-    if (d.songs?.top?.[0]) lines.push(`Most played: ${d.songs.top[0].name} · ${d.songs.top[0].n}×`);
+    if (d.songs?.top?.[0]) lines.push(`Most played: ${tiedAtTop(d.songs) > 1 ? `${tiedAtTop(d.songs)} songs tied` : d.songs.top[0].name} · ${d.songs.top[0].n}×`);
     if (d.releases?.length) lines.push(plural(d.releases.length, 'new release') + ` in ${d.year}`);
-    const third = d.fans?.visits > 0 ? { n: d.fans.visits, label: 'GigList fans' } : d.countries > 1 ? { n: d.countries, label: 'countries' } : { n: d.cities, label: d.cities === 1 ? 'city' : 'cities' };
+    const third = d.fans?.visits > 0 ? { n: d.fans.visits, label: d.fans.visits === 1 ? 'fan visit' : 'fan visits' } : d.countries > 1 ? { n: d.countries, label: 'countries' } : { n: d.cities, label: d.cities === 1 ? 'city' : 'cities' };
     return {
         eyebrow: `${d.year} Wrapped`, title: `${d.band} live`,
         stats: [{ n: d.shows, label: d.shows === 1 ? 'show' : 'shows' }, { n: d.venues, label: d.venues === 1 ? 'venue' : 'venues' }, third],
@@ -1101,8 +1109,8 @@ function injectStyles() {
     s.textContent = `
       @keyframes wFadeUp{from{opacity:0;transform:translateY(18px)}to{opacity:1;transform:none}}
       @keyframes wNudge{0%,100%{transform:translateX(0)}25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
-      #${OVERLAY_ID} .w-sr,#${OVERLAY_ID} .w-sr-btn:not(:focus){position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-      #${OVERLAY_ID} .w-sr-btn:focus{position:absolute;bottom:max(12px,env(safe-area-inset-bottom));z-index:3;background:#fff;color:#111827;border:0;border-radius:999px;padding:10px 16px;font-weight:800}
+      #${OVERLAY_ID} .w-sr,#${OVERLAY_ID} .w-sr-btn:not(:focus-visible){position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+      #${OVERLAY_ID} .w-sr-btn:focus-visible{position:absolute;bottom:max(12px,env(safe-area-inset-bottom));z-index:3;background:#fff;color:#111827;border:0;border-radius:999px;padding:10px 16px;font-weight:800}
       #${OVERLAY_ID} .w-in{animation:wFadeUp .5s ease both;animation-delay:var(--d,0s)}
       #${OVERLAY_ID} .w-nudge{animation:wNudge .3s ease}
       #${OVERLAY_ID} button:focus-visible{outline:3px solid #fff;outline-offset:2px}
@@ -1367,11 +1375,12 @@ function hasPerfsFor(keys) {
 // Band image, releases, setlists and attendance, fetched together and cached per band + year.
 const _bandExtras = new Map();
 function loadBandExtras(band, year, all) {
-    const k = `${band}|${year}`;
+    const keys = pastShows(all).filter(g => [year, year - 1].includes(yearOf(g))).map(g => g['Journal Key']).filter(Boolean);
+    // The shows are part of the key: band mode paints from cache first, then swaps in fresh rows
+    const k = `${band}|${year}|${keys.length}|${hash([...keys].sort().join('|'))}`;
     if (_bandExtras.has(k)) return _bandExtras.get(k);
     const p = (async () => {
         const out = { image: '', masters: [], perfs: [], att: null };
-        const keys = pastShows(all).filter(g => [year, year - 1].includes(yearOf(g))).map(g => g['Journal Key']).filter(Boolean);
         await Promise.all([
             (async () => {
                 try {
@@ -1391,7 +1400,11 @@ function loadBandExtras(band, year, all) {
                     out.perfs = hasPerfsFor(keys)
                         ? window.performanceData
                         : await loadPerformances(keys, window.allVenues || {});
-                } catch (e) { console.warn('[Wrapped] band setlists failed:', e?.message || e); }
+                } catch (e) {
+                    console.warn('[Wrapped] band setlists failed:', e?.message || e);
+                    out.perfs = null;          // "couldn't load", not "this band has no setlists"
+                    _bandExtras.delete(k);     // allow a retry next time
+                }
             })(),
             (async () => { out.att = await bandAttendance(band); })(),
         ]);
@@ -1402,8 +1415,58 @@ function loadBandExtras(band, year, all) {
     return p;
 }
 
+// ─── SAME-DAY DUPLICATES (band mode) ─────────────────────────────────────────
+// setlist.fm often lists ONE real show twice — a festival under both its site and
+// a stage, or a venue under its old and new name — and the band archive keeps a
+// journal row for each, so the show would count twice (shows, timeline, song
+// tallies). Rows on the same date are merged when their setlists match (80%+ of
+// songs in common). Different setlists = genuinely different shows (a radio
+// session and the arena show), so both are kept. A row with no setlist is never
+// merged: without songs to compare we can't tell.
+// Kept row: the one fans tagged themselves at, then a real venue over a "… Stage"
+// row, then the fuller setlist.
+const _songKeyOf = (t) => { const s = String(t).toLowerCase().trim(); return s.replace(/[^\p{L}\p{M}\p{N}]+/gu, '') || s; };
+
+function mergeSameDayDupes(shows, ex, band) {
+    if (!Array.isArray(ex?.perfs) || !ex.perfs.length) return shows;   // no setlists loaded: can't compare
+    const bandKey = normalizeArtist(band);
+    const songsOf = new Map();                                          // journal key -> Set of song keys
+    ex.perfs.forEach(p => {
+        if (normalizeArtist(p.Artist) !== bandKey) return;
+        const raw = String(p.Setlist || '').trim();
+        if (!raw || /^[A-Z]+(_[A-Z]+)+$/.test(raw)) return;             // NOT_FOUND / NO_SONGS_LISTED
+        const set = new Set(raw.split('|').map(_songKeyOf).filter(Boolean));
+        if (set.size) songsOf.set(p['Journal Key'], set);
+    });
+    const sameSetlist = (a, b) => {
+        let shared = 0;
+        a.forEach(k => { if (b.has(k)) shared++; });
+        return shared / (a.size + b.size - shared) >= 0.8;              // Jaccard similarity
+    };
+    const fans    = (g) => ex.att?.byKey?.get(g['Journal Key'])?.count ?? 0;
+    const isStage = (g) => /\bstage\b/i.test(g.OfficialVenue || g.Venue || '');
+    const size    = (g) => songsOf.get(g['Journal Key'])?.size ?? 0;
+
+    const byDate = new Map();
+    shows.forEach(g => { if (!byDate.has(g.Date)) byDate.set(g.Date, []); byDate.get(g.Date).push(g); });
+
+    const drop = new Set();
+    byDate.forEach(group => {
+        if (group.length < 2) return;
+        const kept = [];
+        group.filter(g => songsOf.has(g['Journal Key']))
+            .sort((a, b) => fans(b) - fans(a) || Number(isStage(a)) - Number(isStage(b)) || size(b) - size(a))
+            .forEach(g => {
+                const twin = kept.find(k => sameSetlist(songsOf.get(k['Journal Key']), songsOf.get(g['Journal Key'])));
+                if (twin) drop.add(g); else kept.push(g);
+            });
+    });
+    return drop.size ? shows.filter(g => !drop.has(g)) : shows;
+}
+
 function computeBandWrapped(year, all, ex = {}) {
-    const done = pastShows(all);
+    const _past = pastShows(all);
+    const done = mergeSameDayDupes(_past, ex, window.currentArtist || _past[0]?.Band || '');
     const gigs = done.filter(g => yearOf(g) === year);
     const prev = done.filter(g => yearOf(g) === year - 1);
     const band = window.currentArtist || gigs[0]?.Band || '';
@@ -1496,6 +1559,32 @@ function computeBandWrapped(year, all, ex = {}) {
     const median = lens.length ? lens[Math.floor(lens.length / 2)] : 0;
     const label = (st) => ({ date: st.gig.Date, venue: st.gig.OfficialVenue || st.gig.Venue || '', n: st.songs.length,
                              short: median >= 8 && st.songs.length < median * 0.6 });   // far shorter than usual = probably incomplete
+    // Every opener / closer beyond the usual one, rarest first. Each carries the night it happened
+    // (only meaningful for n = 1). Short sets are skipped: an incomplete setlist.fm entry can be
+    // missing its real first or last song, so it would name the wrong one.
+    const bookendLists = (usualOpener, usualCloser) => {
+        const tallyEnds = (pick) => {
+            const m = new Map();
+            sets.forEach(st => {
+                if (label(st).short) return;
+                const name = pick(st.songs), k = songKey(name);
+                if (!k) return;
+                const e = m.get(k) || { name, n: 0, date: st.gig.Date, venue: st.gig.OfficialVenue || st.gig.Venue || '' };
+                e.n++; m.set(k, e);
+            });
+            return m;
+        };
+        const others = (m, usualOne) => [...m.values()]
+            .filter(e => !usualOne || songKey(e.name) !== songKey(usualOne.name))
+            .sort((a, b) => a.n - b.n || parseDate(a.date) - parseDate(b.date));
+        const o = tallyEnds(s => s[0]), c = tallyEnds(s => s[s.length - 1]);
+        const oo = others(o, usualOpener), cc = others(c, usualCloser);
+        return {
+            openerCount: o.size, closerCount: c.size,
+            otherOpenerCount: oo.length, otherCloserCount: cc.length,
+            otherOpeners: oo.slice(0, 12), otherClosers: cc.slice(0, 12),
+        };
+    };
     const lenByKind = {};
     allSets.forEach(st => { const e = lenByKind[st.kind] || (lenByKind[st.kind] = { shows: 0, total: 0 }); e.shows++; e.total += st.songs.length; });
     Object.values(lenByKind).forEach(e => { e.avg = Math.round(e.total / e.shows); });
@@ -1505,10 +1594,12 @@ function computeBandWrapped(year, all, ex = {}) {
         const top = ranked[0];
         songs = {
             shows: sets.length, distinct: ranked.length, median,
+            topTied: ranked.filter(s => s.n === top.n).length,
             top: ranked.slice(0, 5).map(({ name, n }) => ({ name, n })),
             once: ranked.filter(s => s.n === 1).map(s => ({ name: s.name, ...label(sets[s.at[0]]) })),
             everyNight: sets.length >= 3 ? ranked.filter(s => s.n === sets.length).map(s => s.name) : [],
             opener: usual(openers), closer: usual(closers),
+            ...bookendLists(usual(openers), usual(closers)),
             longest: { n: longestSet.songs.length, date: longestSet.gig.Date, venue: longestSet.gig.OfficialVenue || longestSet.gig.Venue || '' },
             missed: sets.map((st, i) => ({ st, i })).filter(x => !top.at.includes(x.i)).map(x => label(x.st)),
         };
@@ -1659,9 +1750,10 @@ function buildBandSlides(d) {
         slides.push(me ? {
             bg: 'linear-gradient(160deg,#be185d,#7c3aed 60%,#4338ca)',
             html: () => {
-                const rows = me.shows.slice(0, 4).map(x =>
+                const max = window.innerHeight < 620 ? 3 : 4;   // small phones with the browser bars showing
+                const rows = me.shows.slice(0, max).map(x =>
                     `<p style="font-size:14px;font-weight:800;line-height:1.3;margin:0 0 6px">${countryToFlag(x.country) || '🎟️'} ${escapeHtml(formatDayMonth(x.date))} · ${escapeHtml(x.venue)}${x.city ? `<span style="opacity:.75">, ${escapeHtml(x.city)}</span>` : ''}</p>`).join('') +
-                    (me.shows.length > 4 ? `<p style="font-size:12px;opacity:.75;margin:0">+${me.shows.length - 4} more</p>` : '');
+                    (me.shows.length > max ? `<p style="font-size:12px;opacity:.75;margin:0">+${me.shows.length - max} more</p>` : '');
                 const once = me.rarities.filter(r => r.n === 1);
                 return eyebrow(`Your ${d.band} year`) +
                     headline(me.shows.length === d.shows
@@ -1669,9 +1761,9 @@ function buildBandSlides(d) {
                         : `You were at ${me.shows.length} of ${d.shows} shows.`, .05) +
                     `<div class="w-in" style="--d:.25s;margin:4px 0 10px">${rows}</div>` +
                     (me.songs ? sub(`You heard <b>${me.songs}</b> different song${s1(me.songs)}${once.length ? `, including <b>${plural(once.length, 'one-off')}</b> they played nowhere else this year` : ''}.`, .45) : '') +
-                    (me.rarities.length ? chipRow(me.rarities.slice(0, 5).map(r => chip(`${r.name} · ${r.n === 1 ? 'only play' : `${r.n} shows`}`)), .55) : '') +
+                    (me.rarities.length ? chipRow(me.rarities.slice(0, max === 3 ? 2 : 5).map(r => chip(`${r.name} · ${r.n === 1 ? 'only play' : `${r.n} shows`}`)), .55) : '') +
                     buddyRow +
-                    (f?.visits > 0 ? sub(`${plural(f.visits, 'show visit')} logged by GigList fans in ${y}.`, .9) : '');
+                    (f?.visits > 0 && max > 3 ? sub(`${plural(f.visits, 'show visit')} logged by GigList fans in ${y}.`, .9) : '');
             },
         } : {
             bg: 'linear-gradient(160deg,#1e3a8a,#4f46e5 60%,#7c3aed)',
@@ -1738,8 +1830,14 @@ function buildBandSlides(d) {
         const meter = (n) => `<div class="w-in" style="--d:.45s;height:10px;border-radius:5px;background:rgba(255,255,255,.22);margin:18px 0 8px"><div style="height:100%;width:${Math.round(n / sg.shows * 100)}%;background:#fff;border-radius:5px"></div></div>`;
         const reveal = (bg, label, name, line, extra = '') =>
             slides.push({ bg, html: () => eyebrow(label) + headline(escapeHtml(name), .1) + sub(line, .3) + extra });
-        const thenLine = sg.top.length > 1 ? sub(`Then ${sg.top.slice(1, 3).map(s => `${escapeHtml(s.name)} (${s.n})`).join(' and ')}.`, .6) : '';
-        // A clear winner and two runners-up to choose from → ask first; otherwise just tell
+        // Several songs often share the top count, so never name one of them as the single most played
+        const tied = tiedAtTop(sg);
+        const level = sg.top.slice(1).filter(s => s.n === top.n).slice(0, 2).map(s => escapeHtml(s.name));
+        const levelMore = tied - 1 - level.length;
+        const thenLine = tied > 1
+            ? sub(`Level with ${levelMore > 0 ? `${level.join(', ')} and ${levelMore} more` : level.join(' and ')}.`, .6)
+            : sg.top.length > 1 ? sub(`Then ${sg.top.slice(1, 3).map(s => `${escapeHtml(s.name)} (${s.n})`).join(' and ')}.`, .6) : '';
+        // Two songs played less often to choose against → ask first (songs level with the answer are never options); otherwise just tell
         const rivals = sg.top.slice(1).filter(s => s.n < top.n);
         if (top.n >= 2 && sg.shows >= 3 && rivals.length >= 2) {
             const picks = [top, rivals[0], rivals[rivals.length > 2 ? 2 : 1]];
@@ -1747,13 +1845,17 @@ function buildBandSlides(d) {
             slides.push(quizSlide({
                 bg: 'linear-gradient(160deg,#064e3b,#0d9488)',
                 stateKey: 'bandTopSong',
-                question: eyebrow('Most played') + headline(`Which song did ${band} play most in ${y}?`) + sub('Tap your guess.', .25),
+                question: eyebrow('Most played') + headline(`Which of these did ${band} play most in ${y}?`) + sub('Tap your guess.', .25),
                 options: order,
                 renderOption: (s, attrs) => choice(escapeHtml(s.name), attrs),
                 answer: (s) =>
                     `<p class="w-in" style="--d:0s;font-size:22px;font-weight:900;margin:0 0 8px">${s === top ? 'Called it.' : 'Not quite.'}</p>` +
                     headline(escapeHtml(top.name), .1) + sub(`At ${top.n} of ${sg.shows} shows.`, .25) + meter(top.n) + thenLine,
             }));
+        } else if (top.n >= 2 && tied > 1) {
+            reveal('linear-gradient(160deg,#064e3b,#0d9488)', 'Most played', `${tied} songs tied.`, `Each played at ${top.n} of ${sg.shows} shows.`, meter(top.n) +
+                `<div class="w-in" style="--d:.6s;display:flex;flex-wrap:wrap;gap:8px;margin-top:14px">` +
+                sg.top.filter(s => s.n === top.n).map(s => chip(s.name)).join('') + (tied > 5 ? chip(`+${tied - 5} more`) : '') + `</div>`);
         } else if (top.n >= 2) {
             reveal('linear-gradient(160deg,#064e3b,#0d9488)', 'Most played', top.name, `At ${top.n} of ${sg.shows} shows.`, meter(top.n) + thenLine);
         }
@@ -1768,6 +1870,22 @@ function buildBandSlides(d) {
             html: () => eyebrow('First and last') +
                 (sg.opener ? bookend('Usual opener', sg.opener, 'Opened', .1) : '') +
                 (sg.closer ? bookend('Usual closer', sg.closer, 'Closed', .35) : ''),
+        });
+        // The rarer ones: every other opener and closer, rarest first, each with the night it happened
+        const ends = (label, list, total, delay) => {
+            if (!list?.length) return '';
+            const chips = list.slice(0, 8).map(e => chip(e.n === 1 ? `${e.name} · ${formatDayMonth(e.date)}` : `${e.name} ×${e.n}`)).join('') +
+                (total > 8 ? chip(`+${total - 8} more`) : '');
+            return `<div class="w-in" style="--d:${delay}s;margin:0 0 22px"><p style="font-size:11px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;opacity:.75;margin:0 0 8px">${label}</p>` +
+                `<div style="display:flex;flex-wrap:wrap;gap:8px">${chips}</div></div>`;
+        };
+        if (sg.otherOpeners?.length || sg.otherClosers?.length) slides.push({
+            bg: 'linear-gradient(160deg,#134e4a,#0369a1)',
+            html: () => eyebrow('Rarer openers and closers') + headline('Not always the same.') +
+                sub(`${plural(sg.openerCount, 'different opener')} and ${plural(sg.closerCount, 'different closer')}. Rarest first.`, .25) +
+                `<div style="height:14px"></div>` +
+                ends('Also opened with', sg.otherOpeners, sg.otherOpenerCount, .4) +
+                ends('Also closed with', sg.otherClosers, sg.otherCloserCount, .6),
         });
         if (sg.once.length) slides.push({
             bg: 'linear-gradient(160deg,#4c1d95,#7c3aed)',
@@ -1853,9 +1971,10 @@ function buildBandSlides(d) {
                 if (shareUrl) { await copyShareLink(shareUrl); return; }
                 shareUrl = await publishToWrappedPage(async () => ({ year: d.year, payload: bandPayload(d) }), pub, () => { shareUrl = null; }, d.band);
             });
-            const card = prepareCard(`band|${d.band}|${d.year}`, bandCardSpec(d));
+            const card = () => prepareCard(`band|${d.band}|${d.year}`, bandCardSpec(d));
+            card();   // ready before the tap
             stage.querySelector('[data-act="share-year"]')?.addEventListener('click', () =>
-                shareCard(card, { title: `${d.band} in ${d.year}`, text: `${d.band} in ${d.year} #GigList`, filename: `giglist-wrapped-${bandSlug(d.band)}-${d.year}.png` }));
+                shareCard(card(), { title: `${d.band} in ${d.year}`, text: `${d.band} in ${d.year} #GigList`, filename: `giglist-wrapped-${bandSlug(d.band)}-${d.year}.png` }));
             stage.querySelector('[data-act="view"]')?.addEventListener('click', () => {
                 const key = d.upcoming?.['Journal Key']?.toString().trim();
                 closeWrapped();
@@ -1878,7 +1997,10 @@ export async function openBandWrapped(year, all = window.journalData) {
     try {
         // Usually prefetched by the banner; never hold the story up for long
         const ex = (await Promise.race([loadBandExtras(band, year, all), new Promise(r => setTimeout(() => r({}), 3500))])) || {};
-        const data = computeBandWrapped(year, all, ex);
+        // band.js keeps its attendance up to date as the viewer tags shows; prefer it to the prefetched copy,
+        // so tagging from the last slide and watching again shows "Your <band> year"
+        const live = window._bandAttendance;
+        const data = computeBandWrapped(year, all, live?.byKey?.size ? { ...ex, att: live } : ex);
         if (data.shows < BAND_MIN_SHOWS) {
             window.showToast?.(`${band}’s ${year} Wrapped needs ${BAND_MIN_SHOWS} archived shows`, 'info');
             return;
@@ -1917,7 +2039,7 @@ export function initBandWrappedBanner(all = window.journalData) {
     loadBandExtras(band, year, all).then((ex) => {
         if (token !== _bandBannerToken || window.currentArtist !== band) return;   // band changed or rows refreshed
         const n = bandSetlistCount(year, all, ex);
-        if (n !== null && n < BAND_MIN_SETLISTS) return;
+        if (n === null || n < BAND_MIN_SETLISTS) return;   // couldn't load, or too thin
         mountBandBanner(band, year, all, host);
     }).catch(() => {});
 }
@@ -1967,30 +2089,35 @@ export function initWrappedBanner(all) {
 
 // ─── SHARED VIEWER ───────────────────────────────────────────────────────────
 // Entry point for wrapped.html?t=<guid>. Reads one saved snapshot via get_wrapped_share (public, token-gated).
-function sharedMessage(text, replay) {
+function sharedMessage(text, replay, { label = 'Watch again', signup = false } = {}) {
     let el = document.getElementById('w-msg');
     if (!el) { el = document.createElement('div'); el.id = 'w-msg'; el.setAttribute('role', 'status'); document.body.appendChild(el); }
     el.textContent = text;
     if (replay) {
         const b = document.createElement('div');
-        b.innerHTML = pill('Watch again', 'data-act="replay"');
-        b.querySelector('button').addEventListener('click', replay);
+        b.innerHTML = pill(label, 'data-act="replay"') + (signup ? pillGhost('Open GigList', 'data-act="open"') : '');
+        b.querySelector('[data-act="replay"]').addEventListener('click', replay);
+        b.querySelector('[data-act="open"]')?.addEventListener('click', () => { location.href = new URL('./', document.baseURI).href; });
         el.appendChild(b);
     }
 }
 let _sharedRun = null;
-function sharedEndScreen() { sharedMessage('Thanks for watching.', () => _sharedRun?.()); }
+function sharedEndScreen() { sharedMessage('Thanks for watching.', () => _sharedRun?.(), { signup: true }); }
 
 export async function openSharedWrapped(token) {
     token = String(token || '').trim();
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(token)) { sharedMessage('This Wrapped link isn’t valid.'); return; }
     try {
-        let { data: payload, error } = await supabase.rpc('get_wrapped_share', { p_token: token });
-        if (!payload) ({ data: payload, error } = await supabase.rpc('get_wrapped_band_share', { p_token: token }));
-        if (error || !payload || !payload.year) { sharedMessage('This Wrapped link has expired or doesn’t exist.'); return; }
+        // The token doesn't say which kind of story it is, so ask for both at once
+        const [own, band] = await Promise.all(['get_wrapped_share', 'get_wrapped_band_share'].map(fn => supabase.rpc(fn, { p_token: token })));
+        const payload = own.data || band.data;
+        // A dropped connection comes back as an error, not an exception: don't tell the viewer the link is dead
+        if (!payload && (own.error || band.error)) throw own.error || band.error;
+        if (!payload || !payload.year) { sharedMessage('This Wrapped link has expired or doesn’t exist.'); return; }
         // The snapshot is untrusted input: rebuild it field by field before any slide sees it
         if (payload.kind === 'band') {
             const b = { ...bandFromSnapshot(payload), shared: true };
+            document.title = `${b.band} ${b.year} Wrapped · GigList`;
             _sharedRun = () => {
                 document.getElementById('w-msg')?.remove();
                 injectStyles();
@@ -2010,7 +2137,7 @@ export async function openSharedWrapped(token) {
         _sharedRun();
     } catch (e) {
         console.warn('[Wrapped] shared load failed:', e?.message || e);
-        sharedMessage('Couldn’t load this Wrapped. Try again in a moment.');
+        sharedMessage('Couldn’t load this Wrapped. Check your connection.', () => { sharedMessage('Loading…'); openSharedWrapped(token); }, { label: 'Try again' });
     }
 }
 
