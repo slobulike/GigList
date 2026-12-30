@@ -1,8 +1,8 @@
 /**
  * GigList Core Engine
- * v10.6.16 — 2026-12-30
+ * v10.6.17 — 2026-12-30
  * ------------------------------------------------------------------
- * ✅ Fixed sign-in regression (data.js restored), photo upload paths, month search and share text; includes the "Not always the same" slide
+ * ✅ Hand-set show types (TV / radio, festivals) work again; fixed sign-in regression (data.js restored), photo upload paths, month search and share text; includes the "Not always the same" slide
  * ------------------------------------------------------------------
  */
 
@@ -46,7 +46,7 @@ import { syncPushSubscription, initPushUI } from './modules/push.js';
 // Expose on window so profile.js can call it without a direct import
 window.checkNudgeTrigger = checkNudgeTrigger;
 
-const APP_VERSION = "10.6.16";
+const APP_VERSION = "10.6.17";
 
 // Columns of profiles that the app is allowed to read (see the column grants
 // in Supabase). home_lat / home_lng / home_label are deliberately excluded:

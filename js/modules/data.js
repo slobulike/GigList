@@ -434,6 +434,9 @@ const buildAppData = (user, raw) => {
         OfficialVenue:      row.official_venue   || row.OfficialVenue    || '',
         'Journal Key':      row.journal_key      || row['Journal Key']   || '',
         'Festival?':        row.festival ? 'Y' : 'N',
+        // Explicit show type set by hand ('TV / radio', 'Headline', 'Support', …). deriveType()
+        // prefers it over its venue-name keyword guess. Not `type` — that's already past/future.
+        Type:               row.show_type        || row.Type             || '',
         'Festival Lineups': row.festival_lineups || row['Festival Lineups'] || '',
         'Notable Support':  row.notable_support  || row['Notable Support']  || '',
         'Went With':        row.went_with        || row['Went With']     || '',
